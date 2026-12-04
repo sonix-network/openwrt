@@ -1,0 +1,45 @@
+name: Build LGS352C image
+
+on:
+  push:
+    branches:
+      - ci/lgs352c-image
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: self-hosted
+    steps:
+      - uses: actions/checkout@v7
+      - name: Configure LGS352C build
+        run: |
+          set -eu
+          cp sonix/feeds.conf feeds.conf
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          cp sonix/diffconfig-linksys_lgs352c .config
+          cat sonix/overrides >> .config
+          sed -i "s/SONIX-GIT/SONIX-ci.${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}/g" .config
+          make defconfig
+          grep -qx CONFIG_TARGET_realtek_rtl931x_nand_DEVICE_linksys_lgs352c=y .config
+      - name: Build firmware
+        run: |
+          make -j"$(nproc)" download
+          make -j"$(nproc)" world
+      - name: Collect firmware and checksums
+        run: |
+          set -eu
+          mkdir firmware
+          test -f bin/targets/realtek/rtl931x_nand/*linksys_lgs352c*sysupgrade.bin
+          cp bin/targets/realtek/rtl931x_nand/*linksys_lgs352c* firmware/
+          cp bin/targets/realtek/rtl931x_nand/profiles.json firmware/
+          cp .config firmware/build.config
+          cd firmware
+          sha256sum * > SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: lgs352c-firmware
+          path: firmware/
+          if-no-files-found: error
