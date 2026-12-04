@@ -121,6 +121,7 @@ jobs:
   # Publish the build as a pre-release first; the smoke test promotes it to a
   # full release only if the vEdge 1000 actually boots (see smoke-test/promote).
   release:
+    if: github.ref == 'refs/heads/sonix'
     name: Upload release
     runs-on: ubuntu-24.04
     needs:
@@ -147,6 +148,7 @@ jobs:
   # as the vedge1000-boot-log artifact. A failure here leaves the release as a
   # pre-release; a success lets the promote job below mark it a full release.
   smoke-test:
+    if: github.ref == 'refs/heads/sonix'
     name: Smoke test (vEdge 1000)
     needs:
       - setup
@@ -175,6 +177,7 @@ jobs:
   # Only runs if smoke-test succeeded: flip the pre-release to a full release
   # and attach the boot log as proof of a clean boot.
   promote:
+    if: github.ref == 'refs/heads/sonix'
     name: Promote to full release
     runs-on: ubuntu-24.04
     needs:
