@@ -33,25 +33,29 @@ jobs:
       - name: Verify the management packages
         run: |
           cd bin/targets/realtek/rtl931x_nand
-          for package in python3 openssh-server openssh-sftp-server sudo frr nginx-luci-jwt-auth; do
+          for package in python3 openssh-server openssh-sftp-server sudo frr nginx-luci-jwt-auth prometheus-node-exporter; do
             grep -E "^${package} " *linksys_lgs352c.manifest
           done
       - name: Check NAND image sizes
         run: |
           set -euo pipefail
           cd bin/targets/realtek/rtl931x_nand
-          # The kernel has its own 10 MiB partition. Reserve 7 MiB of the
-          # 29 MiB UBI region for UBI overhead, bad blocks and writable overlay.
           python3 - *linksys_lgs352c*sysupgrade.bin <<'PYTHON'
           import sys
           import tarfile
 
           image, = sys.argv[1:]
+          # The two concatenated UBI regions total 29 MiB (232 physical blocks).
+          # Allow two NAND pages per block for UBI headers, four blocks for
+          # UBI housekeeping, five for bad blocks (20 per 1024), and at
+          # least 24 logical blocks for the writable rootfs_data volume.
+          leb_size = 128 * 1024 - 2 * 2048
+          root_limit = (232 - 4 - 5 - 24) * leb_size
           with tarfile.open(image, "r:") as archive:
-              for name, limit_mib in (("kernel", 10), ("root", 22)):
+              for name, limit in (("kernel", 10 * 1024**2), ("root", root_limit)):
                   member = archive.getmember(f"sysupgrade-linksys_lgs352c/{name}")
-                  print(f"{name}: {member.size} bytes, budget {limit_mib} MiB")
-                  if not member.isfile() or not 0 < member.size <= limit_mib * 1024**2:
+                  print(f"{name}: {member.size} bytes, budget {limit} bytes")
+                  if not member.isfile() or not 0 < member.size <= limit:
                       sys.exit(f"Invalid {name} payload size")
           PYTHON
       - name: Collect firmware and checksums
