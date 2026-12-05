@@ -19,6 +19,7 @@ PKG_BUILD_FLAGS:=no-mips16
 GO_PKG:=github.com/prometheus/node_exporter
 GO_PKG_BUILD_PKG:=$(GO_PKG)
 GO_PKG_GCFLAGS:=all=-l
+GO_PKG_TAGS:=nosystemd,nologind,nosupervisord,norunit
 GO_PKG_LDFLAGS_X:=github.com/prometheus/common/version.Version=$(PKG_VERSION)
 
 include $(INCLUDE_DIR)/package.mk
