@@ -1,0 +1,28 @@
+Subject: clocksource/drivers/rtl-otto: Set a nonzero period for the slow restart
+
+The timer erratum workaround relies on a target counter of at least
+eight ticks for the intermediate slow restart. The first clock event
+starts with a zero period from setup, violating that requirement.
+Program a valid period before enabling the intermediate timer. The
+clock event code replaces it with the requested period at the final
+restart.
+
+--- a/drivers/clocksource/timer-rtl-otto.c
++++ b/drivers/clocksource/timer-rtl-otto.c
+@@ -113,12 +113,13 @@
+ 	 * might fail. While the details are unknown the most evident effect is
+ 	 * that the subsequent interrupt will not be fired.
+ 	 *
+-	 * As a workaround issue an intermediate restart with a very slow
+-	 * frequency of ~3kHz keeping the target counter (>=8). So the follow
+-	 * up restart will always be issued outside the critical window.
++	 * Use a slow intermediate restart with a nonzero target counter so
++	 * the next restart is outside the critical window. The previous
++	 * target can be zero on the first start after setup.
+ 	 */
+ 
+ 	rttm_disable_timer(base);
++	rttm_set_period(base, RTTM_MIN_DELTA);
+ 	rttm_enable_timer(base, mode, RTTM_MAX_DIVISOR);
+ }
+ 
