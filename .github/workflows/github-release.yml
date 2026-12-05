@@ -65,6 +65,8 @@ jobs:
           set -xeuo pipefail
           cp -v sonix/feeds.conf .
           ./scripts/feeds update -a
+          install -D -m 0644 sonix/patches/protobuf/010-disable-musttail-on-mips.patch \
+            feeds/packages/libs/protobuf/protobuf/patches/010-disable-musttail-on-mips.patch
           ./scripts/feeds install -a
       - name: Setup build
         id: setup
