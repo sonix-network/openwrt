@@ -14,4 +14,9 @@ if ! git -C feeds/packages apply --reverse --check "$flask_patch" 2>/dev/null; t
 	git -C feeds/packages apply "$flask_patch"
 fi
 
+# Keep the release profiles on the feed recipe. The LGS352C needs a soft-float
+# executable, so build it with the same compiler and ABI as the rest of the image.
+install -m 0644 sonix/packages/prometheus-node-exporter/Makefile \
+	feeds/sonix/utils/prometheus-node-exporter/Makefile
+
 ./scripts/feeds install -a
