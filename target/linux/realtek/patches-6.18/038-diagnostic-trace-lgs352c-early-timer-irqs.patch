@@ -1,0 +1,94 @@
+Subject: Trace LGS352C timer and interrupt state before delay calibration
+
+--- a/drivers/clocksource/timer-rtl-otto.c
++++ b/drivers/clocksource/timer-rtl-otto.c
+@@ -12,6 +12,10 @@
+ #include <linux/jiffies.h>
+ #include <linux/printk.h>
+ #include <linux/sched_clock.h>
++#include <linux/of.h>
++#ifdef CONFIG_MIPS_GIC
++#include <asm/mips-cps.h>
++#endif
+ #include "timer-of.h"
+ 
+ #define RTTM_DATA		0x0
+@@ -101,6 +105,8 @@
+ 
+ 	rttm_ack_irq(to->of_base.base);
+ 	RTTM_DEBUG(to->of_base.base);
++	pr_notice_once("Otto timer delivered its first interrupt, irq=%d cpu=%d\n",
++		       irq, smp_processor_id());
+ 	clkevt->event_handler(clkevt);
+ 
+ 	return IRQ_HANDLED;
+@@ -243,6 +249,36 @@
+ 	return rttm_get_counter(rttm_cs.to.of_base.base);
+ }
+ 
++#if defined(CONFIG_MACH_REALTEK_RTL) && defined(CONFIG_MIPS_GIC)
++void __init lgs352c_trace_timer(const char *phase, bool wait);
++
++void __init lgs352c_trace_timer(const char *phase, bool wait)
++{
++	struct timer_of *to = this_cpu_ptr(&rttm_to);
++	void __iomem *base = to->of_base.base;
++	u32 start;
++	unsigned int i;
++
++	if (!base || !of_machine_is_compatible("linksys,lgs352c"))
++		return;
++
++	if (wait) {
++		start = read_c0_count();
++		for (i = 0; i < 10000000 && read_c0_count() - start < 12500000; i++)
++			cpu_relax();
++	}
++	pr_notice("%s: status=%08x cause=%08x jiffies=%lu irq=%d timer data=%08x count=%08x ctrl=%08x int=%08x\n",
++		  phase, read_c0_status(), read_c0_cause(), jiffies,
++		  to->of_irq.irq, __raw_readl(base + RTTM_DATA),
++		  __raw_readl(base + RTTM_CNT), __raw_readl(base + RTTM_CTRL),
++		  __raw_readl(base + RTTM_INT));
++	if (mips_gic_present())
++		pr_notice("%s: GIC input 0 mask=%d pending=%d pin=%08x vp=%08x\n",
++			  phase, (int)read_gic_mask(0), (int)read_gic_pend(0),
++			  read_gic_map_pin(0), read_gic_map_vp(0));
++}
++#endif
++
+ static int rttm_cpu_starting(unsigned int cpu)
+ {
+ 	struct timer_of *to = per_cpu_ptr(&rttm_to, cpu);
+--- a/init/main.c
++++ b/init/main.c
+@@ -889,6 +889,12 @@
+ #endif
+ }
+ 
++#if defined(CONFIG_MACH_REALTEK_RTL) && defined(CONFIG_MIPS_GIC) && defined(CONFIG_REALTEK_OTTO_TIMER)
++extern void lgs352c_trace_timer(const char *phase, bool wait);
++#else
++static inline void lgs352c_trace_timer(const char *phase, bool wait) { }
++#endif
++
+ asmlinkage __visible __init __no_sanitize_address __noreturn __no_stack_protector
+ void start_kernel(void)
+ {
+@@ -1020,7 +1026,9 @@
+ 	WARN(!irqs_disabled(), "Interrupts were enabled early\n");
+ 
+ 	early_boot_irqs_disabled = false;
++	lgs352c_trace_timer("before local_irq_enable", false);
+ 	local_irq_enable();
++	lgs352c_trace_timer("after local_irq_enable", false);
+ 
+ 	kmem_cache_init_late();
+ 
+@@ -1058,6 +1066,7 @@
+ 	if (late_time_init)
+ 		late_time_init();
+ 	sched_clock_init();
++	lgs352c_trace_timer("before calibrate_delay", true);
+ 	calibrate_delay();
+ 
+ 	arch_cpu_finalize_init();
