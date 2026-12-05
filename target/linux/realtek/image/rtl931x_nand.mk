@@ -2,6 +2,12 @@
 
 include ./common.mk
 
+define Build/lgs352c-legacy-ramdisk
+	$(STAGING_DIR_HOST)/bin/mkimage -A mips -O linux -T ramdisk -C none -a 0 -e 0 \
+		-n "OpenWrt $(LINUX_VERSION) RAM root" \
+		-d "$(KERNEL_BUILD_DIR)/initrd$(if $(TARGET_PER_DEVICE_ROOTFS),.$(ROOTFS_ID/$(DEVICE_NAME))).cpio$(strip $(call Build/initrd_compression))" "$@"
+endef
+
 define Device/linksys_lgs352c
   $(Device/uimage-rt-loader)
   SOC := rtl9311
@@ -16,6 +22,12 @@ define Device/linksys_lgs352c
   PAGESIZE := 2048
   BLOCKSIZE := 128k
   UBINIZE_OPTS := -E 5
+ifeq ($(IB),)
+ifneq ($(CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE),)
+  ARTIFACTS := initramfs-ramdisk.bin
+  ARTIFACT/initramfs-ramdisk.bin := lgs352c-legacy-ramdisk
+endif
+endif
   KERNEL := \
 	$$(KERNEL) | \
 	pad-to $$(BLOCKSIZE)
