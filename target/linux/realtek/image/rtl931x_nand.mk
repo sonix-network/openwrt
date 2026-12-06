@@ -38,3 +38,18 @@ endif
 	append-metadata
 endef
 TARGET_DEVICES += linksys_lgs352c
+
+define Build/append-lgs352c-recovery-dtb
+	cat $(KDIR)/image-$(word 2,$(DEVICE_DTS)).dtb >> $@
+endef
+
+define Device/linksys_lgs352c-full-nand
+  $(Device/linksys_lgs352c)
+  DEVICE_VARIANT := Full NAND
+  DEVICE_DTS := rtl9311_linksys_lgs352c-full-nand rtl9311_linksys_lgs352c-full-nand-recovery
+  SUPPORTED_DEVICES := linksys,lgs352c-full-nand
+  IMAGE_SIZE := 120832k
+  UBINIZE_OPTS := -E 20
+  KERNEL_INITRAMFS := kernel-bin | append-lgs352c-recovery-dtb | rt-compress | rt-loader | uImage none
+endef
+TARGET_DEVICES += linksys_lgs352c-full-nand
