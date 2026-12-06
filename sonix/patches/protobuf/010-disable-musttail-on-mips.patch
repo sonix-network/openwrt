@@ -1,0 +1,17 @@
+protobuf: use the parser fallback on MIPS
+
+GCC 15 recognizes clang::musttail, but rejects required sibling calls
+in the protobuf parser when compiling for MIPS64 Octeon. Use the same
+non-tail-call parser path already used on other affected architectures.
+
+--- a/src/google/protobuf/port_def.inc
++++ b/src/google/protobuf/port_def.inc
+@@ -227,7 +227,7 @@
+ #error PROTOBUF_TAILCALL was previously defined
+ #endif
+ #if ABSL_HAVE_CPP_ATTRIBUTE(clang::musttail) && !defined(__arm__) &&  \
+-    !defined(_ARCH_PPC) && !defined(__wasm__) &&                      \
++    !defined(_ARCH_PPC) && !defined(__wasm__) && !defined(__mips__) && \
+     !(defined(_MSC_VER) && defined(_M_IX86)) && !defined(__i386__)
+ // Compilation fails on ARM32: b/195943306
+ // Compilation fails on powerpc64le: b/187985113
