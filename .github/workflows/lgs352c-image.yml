@@ -5,7 +5,7 @@ on:
   push:
     branches:
       - ci/lgs352c-nand
-      - ci/lgs352c-combined
+      - ci/lgs352c-switching
 
 permissions:
   contents: read
@@ -31,7 +31,7 @@ jobs:
       - name: Verify the management packages
         run: |
           cd bin/targets/realtek/rtl931x_nand
-          for package in python3 openssh-server openssh-sftp-server sudo frr nginx-luci-jwt-auth prometheus-node-exporter; do
+          for package in python3 openssh-server openssh-sftp-server sudo frr nginx-luci-jwt-auth prometheus-node-exporter ustp tc-tiny kmod-sched-flower; do
             grep -E "^${package} " *linksys_lgs352c.manifest
           done
       - name: Check NAND image sizes

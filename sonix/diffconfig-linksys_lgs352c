@@ -444,3 +444,6 @@ CONFIG_shadow-all=y
 # CONFIG_LLDPD_WITH_EDP is not set
 # CONFIG_LLDPD_WITH_FDP is not set
 # CONFIG_LLDPD_WITH_SONMP is not set
+CONFIG_PACKAGE_kmod-sched-flower=y
+CONFIG_PACKAGE_tc-tiny=y
+CONFIG_PACKAGE_ustp=y
