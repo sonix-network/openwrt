@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - ci/lgs352c-nand
+      - ci/lgs352c-combined
 
 permissions:
   contents: read
@@ -60,6 +61,7 @@ jobs:
           set -eu
           mkdir firmware
           test -f bin/targets/realtek/rtl931x_nand/*linksys_lgs352c*sysupgrade.bin
+          test -f bin/targets/realtek/rtl931x_nand/*linksys_lgs352c*initramfs-ramdisk.bin
           cp bin/targets/realtek/rtl931x_nand/*linksys_lgs352c* firmware/
           cp bin/targets/realtek/rtl931x_nand/profiles.json firmware/
           cp .config firmware/build.config
