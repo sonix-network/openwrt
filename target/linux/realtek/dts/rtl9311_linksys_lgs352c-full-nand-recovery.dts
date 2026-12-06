@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: (GPL-2.0-or-later or MIT)
+
+#include "rtl9311_linksys_lgs352c-full-nand.dts"
+
+/ {
+	chosen {
+		/* Inspect the old contents before attaching the new UBI partition. */
+		bootargs = "earlycon rdinit=/bin/sh";
+	};
+};

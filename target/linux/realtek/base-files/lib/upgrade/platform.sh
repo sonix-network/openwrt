@@ -76,6 +76,17 @@ platform_check_image() {
 	local board=$(board_name)
 
 	case "$board" in
+	linksys,lgs352c|linksys,lgs352c-full-nand)
+		# A sysupgrade archive must match the layout of the running kernel.
+		[ "$(tar xOf "$1" "sysupgrade-${board//,/_}/CONTROL" 2>/dev/null)" = \
+		  "BOARD=${board//,/_}" ] || return 74
+		nand_do_platform_check "$board" "$1" || return 74
+		if [ "$board" = "linksys,lgs352c-full-nand" ] &&
+		   [ -z "$(nand_find_ubi ubi-full)" ]; then
+			echo "Initialize ubi-full from the recovery image before installing Full NAND." >&2
+			return 74
+		fi
+		;;
 	draytek,g2282x)
 		draytek_g2282x_set_part_name || return 1
 		;;
@@ -118,6 +129,10 @@ platform_do_upgrade() {
 	linksys,lgs328c|\
 	linksys,lgs328mpc-v2|\
 	linksys,lgs352c)
+		nand_do_upgrade "$1"
+		;;
+	linksys,lgs352c-full-nand)
+		CI_UBIPART="ubi-full"
 		nand_do_upgrade "$1"
 		;;
 	plasmacloud,esx28|\
