@@ -398,6 +398,7 @@ const struct rtldsa_config rtldsa_931x_cfg = {
 	/* imr_glb does not exist on RTL931X */
 	.n_counters = 2048,
 	.n_pie_blocks = 16,
+	.pie_cls_flower = true,
 	.port_ignore = 0x3f,
 	.vlan_tables_read = otto_vlan_931x_tables_read,
 	.vlan_set_tagged = otto_vlan_931x_set_tagged,

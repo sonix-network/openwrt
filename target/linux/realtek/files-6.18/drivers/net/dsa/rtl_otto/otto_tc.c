@@ -493,15 +493,64 @@ void otto_tc_cleanup(struct otto_dsa_priv *priv)
 	mutex_destroy(&priv->tc_flow_lock);
 }
 
+static int otto_tc_931x_drop_rule(struct rtl83xx_flow *flow,
+				 struct flow_cls_offload *f, int port)
+{
+	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
+	struct flow_match_basic basic;
+	struct flow_match_ports ports;
+	u64 keys = BIT_ULL(FLOW_DISSECTOR_KEY_CONTROL) |
+		   BIT_ULL(FLOW_DISSECTOR_KEY_BASIC) |
+		   BIT_ULL(FLOW_DISSECTOR_KEY_PORTS);
+
+	if (port < 0 || port >= flow->priv->r->cpu_port ||
+	    rule->match.dissector->used_keys != keys ||
+	    flow_rule_match_has_control_flags(rule, f->common.extack) ||
+	    rule->action.num_entries != 1 ||
+	    rule->action.entries[0].id != FLOW_ACTION_DROP)
+		return -EOPNOTSUPP;
+
+	if (!flow_action_hw_stats_check(&rule->action, f->common.extack,
+					FLOW_ACTION_HW_STATS_DISABLED_BIT))
+		return -EOPNOTSUPP;
+
+	flow_rule_match_basic(rule, &basic);
+	if (basic.mask->n_proto != htons(0xffff) ||
+	    basic.key->n_proto != htons(ETH_P_IP) ||
+	    basic.mask->ip_proto != 0xff || basic.key->ip_proto != IPPROTO_UDP)
+		return -EOPNOTSUPP;
+
+	flow_rule_match_ports(rule, &ports);
+	if (!ports.mask->src && !ports.mask->dst)
+		return -EOPNOTSUPP;
+
+	flow->rule.frame_type = 2; /* IPv4 */
+	flow->rule.frame_type_m = 3;
+	flow->rule.frame_type_l4 = 0; /* UDP */
+	flow->rule.frame_type_l4_m = 7;
+	flow->rule.not_first_frag_m = true;
+	flow->rule.sport = ntohs(ports.key->src);
+	flow->rule.sport_m = ntohs(ports.mask->src);
+	flow->rule.dport = ntohs(ports.key->dst);
+	flow->rule.dport_m = ntohs(ports.mask->dst);
+	flow->rule.phase = PHASE_IACL;
+	flow->rule.spm = BIT_ULL(port);
+	flow->rule.spm_m = BIT_ULL(port);
+	flow->rule.drop = true;
+
+	return 0;
+}
+
 static int otto_tc_configure_flower(struct otto_dsa_priv *priv,
 				    struct flow_cls_offload *f, int ingress_port)
 {
 	struct rtl83xx_flow *flow;
+	bool rtl931x = priv->family_id == RTL9310_FAMILY_ID;
 	int err = 0;
 
 	dev_dbg(priv->dev, "configuring flower rule\n");
 
-	if (!priv->r->packet_cntr_read || !priv->r->packet_cntr_clear)
+	if (!rtl931x && (!priv->r->packet_cntr_read || !priv->r->packet_cntr_clear))
 		return -EOPNOTSUPP;
 
 	dev_dbg(priv->dev, "cookie %08lx\n", f->cookie);
@@ -542,7 +591,10 @@ static int otto_tc_configure_flower(struct otto_dsa_priv *priv,
 		goto out_free;
 	}
 
-	err = otto_tc_add_flow(priv, f, flow);
+	if (rtl931x)
+		err = otto_tc_931x_drop_rule(flow, f, ingress_port);
+	else
+		err = otto_tc_add_flow(priv, f, flow);
 	if (err)
 		goto out_remove;
 
@@ -555,8 +607,8 @@ static int otto_tc_configure_flower(struct otto_dsa_priv *priv,
 	 * so the implied LOG entry cannot alias an L3 route PIE rule's counter.
 	 * Elsewhere the rule logs into a counter of its own from the allocator.
 	 */
-	flow->rule.log_sel = true;
-	if (!priv->r->pie_rule_id_is_log_counter) {
+	flow->rule.log_sel = !rtl931x;
+	if (flow->rule.log_sel && !priv->r->pie_rule_id_is_log_counter) {
 		flow->rule.packet_cntr = otto_stats_packet_cntr_alloc(priv);
 		if (flow->rule.packet_cntr < 0) {
 			err = -ENOSPC;
@@ -569,7 +621,7 @@ static int otto_tc_configure_flower(struct otto_dsa_priv *priv,
 	if (err)
 		goto out_remove;
 
-	if (priv->r->pie_rule_id_is_log_counter)
+	if (flow->rule.log_sel && priv->r->pie_rule_id_is_log_counter)
 		flow->rule.packet_cntr = flow->rule.id;
 	dev_dbg(priv->dev, "using PIE rule counter %d\n", flow->rule.packet_cntr);
 	otto_tc_packet_cntr_clear(priv, flow->rule.packet_cntr);
@@ -661,15 +713,18 @@ static int otto_tc_stats_flower(struct otto_dsa_priv *priv,
 	/* tc_flow_lock keeps the flow alive for the duration of the sleeping
 	 * counter read, so it is safe to dereference it here.
 	 */
-	if (flow->rule.packet_cntr >= 0) {
-		mutex_lock(&priv->reg_mutex);
-		total_packets = priv->r->packet_cntr_read(priv, flow->rule.packet_cntr);
-		mutex_unlock(&priv->reg_mutex);
-		dev_dbg(priv->dev, "total packets: %u\n", total_packets);
-
-		new_packets = total_packets - flow->rule.last_packet_cnt;
-		flow->rule.last_packet_cnt = total_packets;
+	if (flow->rule.packet_cntr < 0) {
+		err = -EOPNOTSUPP;
+		goto out_unlock;
 	}
+
+	mutex_lock(&priv->reg_mutex);
+	total_packets = priv->r->packet_cntr_read(priv, flow->rule.packet_cntr);
+	mutex_unlock(&priv->reg_mutex);
+	dev_dbg(priv->dev, "total packets: %u\n", total_packets);
+
+	new_packets = total_packets - flow->rule.last_packet_cnt;
+	flow->rule.last_packet_cnt = total_packets;
 
 	/* We have no byte counter, report packets only */
 	flow_stats_update(&cls_flower->stats, 0, new_packets, 0, lastused,
