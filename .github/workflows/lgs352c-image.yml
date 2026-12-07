@@ -6,6 +6,7 @@ on:
     branches:
       - ci/lgs352c-nand
       - ci/lgs352c-full-nand
+      - ci/lgs352c-full-nand-qualification
 
 permissions:
   contents: read
@@ -14,7 +15,7 @@ jobs:
   build:
     runs-on: self-hosted
     env:
-      LGS352C_DEVICE: ${{ github.ref_name == 'ci/lgs352c-full-nand' && 'linksys_lgs352c-full-nand' || 'linksys_lgs352c' }}
+      LGS352C_DEVICE: ${{ startsWith(github.ref_name, 'ci/lgs352c-full-nand') && 'linksys_lgs352c-full-nand' || 'linksys_lgs352c' }}
     steps:
       - uses: actions/checkout@v7
       - name: Configure LGS352C build
