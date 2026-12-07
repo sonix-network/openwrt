@@ -1,0 +1,20 @@
+From: Codex <codex@openai.com>
+Subject: watchdog: realtek-otto: mask phase 1 IRQ without waiting during restart
+
+The MIPS restart path stops secondary CPUs before calling the
+watchdog restart notifier. Waiting for the phase 1 handler at that
+point can stall if it was executing on a stopped CPU. Mask the
+interrupt without waiting so the restart path can request the reset.
+
+--- a/drivers/watchdog/realtek_otto_wdt.c
++++ b/drivers/watchdog/realtek_otto_wdt.c
+@@ -167,7 +167,8 @@
+ 	u32 reset_mode;
+ 	u32 v;
+ 
+-	disable_irq(ctrl->irq_phase1);
++	/* A stopped CPU cannot finish an active phase 1 interrupt. */
++	disable_irq_nosync(ctrl->irq_phase1);
+ 
+ 	switch (reboot_mode) {
+ 	case REBOOT_SOFT:
