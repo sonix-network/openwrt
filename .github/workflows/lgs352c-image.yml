@@ -7,6 +7,7 @@ on:
       - ci/lgs352c-nand
       - ci/lgs352c-full-nand
       - ci/lgs352c-full-nand-qualification
+      - ci/lgs352c-full-nand-acl
 
 permissions:
   contents: read
@@ -39,7 +40,9 @@ jobs:
             grep -E "^${package} " *-"$LGS352C_DEVICE".manifest
           done
           if [ "$LGS352C_DEVICE" = linksys_lgs352c-full-nand ]; then
-            grep -q '^ustp ' *-"$LGS352C_DEVICE".manifest
+            for package in ustp tc-tiny kmod-sched-flower; do
+              grep -q "^${package} " *-"$LGS352C_DEVICE".manifest
+            done
           fi
       - name: Check NAND image sizes
         run: |
