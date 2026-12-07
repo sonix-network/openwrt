@@ -251,6 +251,7 @@ enum rtpcs_page {
 
 #define SDS_EXT_REG29			0x1d
 #define  RTL93XX_XSG_LINK_STS		GENMASK(8, 0)
+#define  RTL931X_XSG_RX_LINK		BIT(11)
 
 /* PAGE_FIB_EXT */
 
@@ -3682,6 +3683,10 @@ static int rtpcs_931x_sds_get_xsgmii_link(struct rtpcs_serdes *sds)
 		if (val < 0)
 			return val;
 		if ((val & RTL93XX_XSG_LINK_STS) != RTL93XX_XSG_LINK_STS)
+			return 0;
+
+		/* Channel sync can persist while the receiver has lost link. */
+		if (!(val & RTL931X_XSG_RX_LINK))
 			return 0;
 	}
 
