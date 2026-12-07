@@ -2260,7 +2260,7 @@ static void rtpcs_93xx_rx_linkmon_work_handler(struct work_struct *work)
 	    time_before64(get_jiffies_64(), sds->rxmon_recovery_after))
 		goto rearm;
 
-	dev_dbg(sds->ctrl->dev,
+	dev_info(sds->ctrl->dev,
 		"SerDes %u: RX link loss confirmed; restoring baseline and rearming calibration\n",
 		sds->id);
 	sds->ops->post_config(sds, sds->hw_mode);
