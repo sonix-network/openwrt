@@ -38,6 +38,9 @@ jobs:
           for package in python3 openssh-server openssh-sftp-server sudo frr nginx-luci-jwt-auth prometheus-node-exporter; do
             grep -E "^${package} " *-"$LGS352C_DEVICE".manifest
           done
+          if [ "$LGS352C_DEVICE" = linksys_lgs352c-full-nand ]; then
+            grep -q '^ustp ' *-"$LGS352C_DEVICE".manifest
+          fi
       - name: Check NAND image sizes
         run: |
           set -euo pipefail

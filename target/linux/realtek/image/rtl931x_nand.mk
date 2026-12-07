@@ -48,7 +48,7 @@ define Device/linksys_lgs352c-full-nand
   DEVICE_VARIANT := Full NAND
   DEVICE_DTS := rtl9311_linksys_lgs352c-full-nand rtl9311_linksys_lgs352c-full-nand-recovery
   SUPPORTED_DEVICES := linksys,lgs352c-full-nand
-  DEVICE_PACKAGES += nand-utils
+  DEVICE_PACKAGES += nand-utils ustp
   IMAGE_SIZE := 120832k
   UBINIZE_OPTS := -E 20
   KERNEL_INITRAMFS := kernel-bin | append-lgs352c-recovery-dtb | rt-compress | rt-loader | uImage none
