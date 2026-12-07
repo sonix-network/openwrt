@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - ci/lgs352c-nand
+      - ci/lgs352c-xsgmii-rx
 
 permissions:
   contents: read

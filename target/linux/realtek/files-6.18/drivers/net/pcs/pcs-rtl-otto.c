@@ -4121,6 +4121,10 @@ static int rtpcs_931x_sds_rxcal_leq_adapt(struct rtpcs_serdes *sds)
 	rtpcs_931x_sds_rxeq_leq_set_adapt(sds, true);
 	msleep(100);
 
+	/* Reacquire XSGMII RX after the equalizer has settled. */
+	if (sds->hw_mode == RTPCS_SDS_MODE_XSGMII)
+		rtpcs_931x_sds_rx_reset(sds);
+
 	dev_dbg(sds->ctrl->dev, "SerDes %u LEQ = %#x\n", sds->id,
 		rtpcs_931x_sds_rxeq_leq_get_coef(sds));
 
