@@ -575,6 +575,7 @@ static const struct rtsds_config rtsds_931x_cfg = {
 	.sds_cnt		= RTSDS_931X_SDS_CNT,
 	.page_cnt		= RTSDS_931X_PAGE_CNT,
 	.base			= RTSDS_931X_BASE,
+	.post_op_delay_us	= 10,
 	.get_backing_sds	= rtsds_931x_get_backing_sds,
 	.read			= rtsds_93xx_read,
 	.write			= rtsds_93xx_write,
