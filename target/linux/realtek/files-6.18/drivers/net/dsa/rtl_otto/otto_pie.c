@@ -2366,17 +2366,8 @@ void otto_pie_930x_rule_dump_raw(u32 r[])
 		 r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
 	pr_debug("r 8 - 15: %08x %08x %08x %08x %08x %08x %08x %08x\n",
 		 r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[15]);
-	pr_debug("r 16 - 18: %08x %08x %08x\n", r[16], r[17], r[18]);
-	pr_debug("Match  : %08x %08x %08x %08x %08x %08x\n", r[0], r[1], r[2], r[3], r[4], r[5]);
-	pr_debug("Fixed  : %06x\n", r[6] >> 8);
-	pr_debug("Match M: %08x %08x %08x %08x %08x %08x\n",
-		 (r[6] << 24) | (r[7] >> 8), (r[7] << 24) | (r[8] >> 8), (r[8] << 24) | (r[9] >> 8),
-		 (r[9] << 24) | (r[10] >> 8), (r[10] << 24) | (r[11] >> 8),
-		 (r[11] << 24) | (r[12] >> 8));
-	pr_debug("R[13]:   %08x\n", r[13]);
-	pr_debug("Fixed M: %06x\n", ((r[12] << 16) | (r[13] >> 16)) & 0xffffff);
-	pr_debug("Valid / not / and1 / and2 : %1x\n", (r[13] >> 12) & 0xf);
-	pr_debug("r 13-16: %08x %08x %08x %08x\n", r[13], r[14], r[15], r[16]);
+	pr_debug("r 16 - 21: %08x %08x %08x %08x %08x %08x\n",
+		 r[16], r[17], r[18], r[19], r[20], r[21]);
 }
 
 int otto_pie_930x_rule_write(struct otto_dsa_priv *priv, int idx, struct pie_rule *pr)
@@ -2774,12 +2765,12 @@ static int otto_pie_931x_data_fill(enum rtl931x_template_field_id field_type, st
 
 	switch (field_type) {
 	case RTL931X_TEMPLATE_FIELD_SPM0:
-		*data = pr->spm;
-		*data_m = pr->spm_m;
-		break;
 	case RTL931X_TEMPLATE_FIELD_SPM1:
-		*data = pr->spm >> 16;
-		*data_m = pr->spm_m >> 16;
+	case RTL931X_TEMPLATE_FIELD_SPM2:
+	case RTL931X_TEMPLATE_FIELD_SPM3:
+		word = field_type - RTL931X_TEMPLATE_FIELD_SPM0;
+		*data = pr->spm >> (16 * word);
+		*data_m = pr->spm_m >> (16 * word);
 		break;
 	case RTL931X_TEMPLATE_FIELD_OTAG:
 		*data = pr->otag;
@@ -2926,20 +2917,14 @@ static int otto_pie_931x_data_fill(enum rtl931x_template_field_id field_type, st
  */
 static void otto_pie_931x_write_templated(u32 r[], struct pie_rule *pr, enum rtl931x_template_field_id t[])
 {
-	for (int i = 0; i < N_FIXED_FIELDS; i++) {
+	for (int i = 0; i < N_FIXED_FIELDS_RTL931X; i++) {
 		u16 data, data_m;
 
 		otto_pie_931x_data_fill(t[i], pr, &data, &data_m);
 
-		/* On the RTL9300, the mask fields are not word aligned! */
-		if (!(i % 2)) {
-			r[5 - i / 2] = data;
-			r[12 - i / 2] |= ((u32)data_m << 8);
-		} else {
-			r[5 - i / 2] |= ((u32)data) << 16;
-			r[12 - i / 2] |= ((u32)data_m) << 24;
-			r[11 - i / 2] |= ((u32)data_m) >> 8;
-		}
+		/* Field 0 starts at word 6 bit 0, and its mask at word 14 bit 16. */
+		r[6 - i / 2] |= (u32)data << (16 * (i % 2));
+		r[14 - (i + 1) / 2] |= (u32)data_m << (16 * ((i + 1) % 2));
 	}
 }
 
@@ -3170,6 +3155,14 @@ static int otto_pie_931x_verify_template(struct otto_dsa_priv *priv,
 
 	if (pr->dport_m && !otto_pie_931x_templ_has(t, RTL931X_TEMPLATE_FIELD_L4_DPORT))
 		return -1;
+
+	if (pr->spm_m) {
+		for (int word = 0; word < 4; word++) {
+			if ((u16)(pr->spm_m >> (16 * word)) &&
+			    !otto_pie_931x_templ_has(t, RTL931X_TEMPLATE_FIELD_SPM0 + word))
+				return -1;
+		}
+	}
 
 	/* TODO: Check more */
 
