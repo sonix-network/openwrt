@@ -84,25 +84,7 @@ jobs:
           set -eu
           archive=toolchain.tar.zst
           path="snapshots/targets/$TOOLCHAIN_TARGET/$TOOLCHAIN_VARIANT/$TOOLCHAIN_ARCHIVE"
-          rm -f "$archive"
-          for host in downloads.openwrt.org mirror-03.infra.openwrt.org downloads.openwrt.org mirror-03.infra.openwrt.org; do
-            if curl --fail --silent --show-error --location --connect-timeout 10 --max-time 240 \
-              --continue-at - "https://$host/$path" -o "$archive"; then
-              digest=$(sha256sum "$archive" | cut -d ' ' -f 1)
-              case " $TOOLCHAIN_SHA256S " in
-                *" $digest "*)
-                  printf 'Verified %s SHA-256 %s\n' "$TOOLCHAIN_ARCHIVE" "$digest"
-                  verified=1
-                  break
-                  ;;
-              esac
-              printf 'No catalog supplied SHA-256 %s for %s.\n' "$digest" "$TOOLCHAIN_ARCHIVE" >&2
-              rm -f "$archive"
-            elif [ -f "$archive" ]; then
-              printf 'Retained %s bytes for the next download attempt.\n' "$(stat -c %s "$archive")"
-            fi
-          done
-          test "${verified:-0}" = 1
+          python3 scripts/download-release-toolchain.py "$path" "$TOOLCHAIN_SHA256S" "$archive"
           mkdir -p toolchain/
           tar -C toolchain/ -xf toolchain.tar.zst '*/toolchain-*/' --strip-components=2
           rm -f toolchain.tar.zst
