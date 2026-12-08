@@ -61,6 +61,7 @@ jobs:
     needs: setup
     runs-on: self-hosted
     strategy:
+      fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.setup.outputs.matrix) }}
     steps:
@@ -75,10 +76,22 @@ jobs:
           TOOLCHAIN_SHA256: ${{ matrix.toolchain_sha256 }}
         run: |
           set -eu
-          curl --fail --silent --show-error --location --connect-timeout 10 --max-time 600 --retry 2 \
-            "https://downloads.openwrt.org/snapshots/targets/$TOOLCHAIN_TARGET/$TOOLCHAIN_VARIANT/$TOOLCHAIN_ARCHIVE" \
-            -o toolchain.tar.zst
-          printf '%s  %s\n' "$TOOLCHAIN_SHA256" toolchain.tar.zst | sha256sum -c -
+          archive=toolchain.tar.zst
+          path="snapshots/targets/$TOOLCHAIN_TARGET/$TOOLCHAIN_VARIANT/$TOOLCHAIN_ARCHIVE"
+          rm -f "$archive"
+          for host in downloads.openwrt.org mirror-03.infra.openwrt.org downloads.openwrt.org mirror-03.infra.openwrt.org; do
+            if curl --fail --silent --show-error --location --connect-timeout 10 --max-time 240 \
+              --continue-at - "https://$host/$path" -o "$archive"; then
+              if printf '%s  %s\n' "$TOOLCHAIN_SHA256" "$archive" | sha256sum -c -; then
+                verified=1
+                break
+              fi
+              rm -f "$archive"
+            elif [ -f "$archive" ]; then
+              printf 'Retained %s bytes for the next download attempt.\n' "$(stat -c %s "$archive")"
+            fi
+          done
+          test "${verified:-0}" = 1
           mkdir -p toolchain/
           tar -C toolchain/ -xf toolchain.tar.zst '*/toolchain-*/' --strip-components=2
           rm -f toolchain.tar.zst
