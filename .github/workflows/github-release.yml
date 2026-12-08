@@ -38,22 +38,28 @@ jobs:
           import re
           import subprocess
 
+          hosts = ("downloads.openwrt.org", "mirror-03.infra.openwrt.org")
           matrix = []
           for target, variant in (("octeon", "generic"), ("x86", "64")):
-              url = f"https://downloads.openwrt.org/snapshots/targets/{target}/{variant}/"
-              catalog = subprocess.check_output(
-                  ["curl", "--fail", "--silent", "--show-error", "--location",
-                   "--connect-timeout", "8", "--max-time", "25", "--retry", "2", url],
-                  text=True,
-              )
               filename = rf"openwrt-toolchain-{target}-{variant}_[A-Za-z0-9._-]+\.Linux-x86_64\.tar\.zst"
-              rows = re.findall(rf'<a href="({filename})">[^<]*</a></td>\s*'
-                                r'<td class="sh">([0-9a-f]{64})</td>', catalog)
-              if len(rows) != 1:
-                  raise SystemExit(f"Expected one toolchain with a SHA-256 digest at {url}")
-              archive, digest = rows[0]
+              entries = []
+              for host in hosts:
+                  url = f"https://{host}/snapshots/targets/{target}/{variant}/"
+                  result = subprocess.run(
+                      ["curl", "--fail", "--silent", "--show-error", "--location",
+                       "--connect-timeout", "8", "--max-time", "25", "--retry", "1", url],
+                      text=True, capture_output=True,
+                  )
+                  rows = re.findall(rf'<a href="({filename})">[^<]*</a></td>\s*'
+                                    r'<td class="sh">([0-9a-f]{64})</td>', result.stdout)
+                  if result.returncode == 0 and len(rows) == 1:
+                      entries.append(rows[0])
+              if not entries:
+                  raise SystemExit(f"No OpenWrt catalog published a toolchain digest for {target}/{variant}")
+              archive = entries[0][0]
+              digests = sorted({digest for name, digest in entries if name == archive})
               matrix.append({"target": target, "variant": variant,
-                             "toolchain": archive, "toolchain_sha256": digest})
+                             "toolchain": archive, "toolchain_sha256s": " ".join(digests)})
           print(f"matrix={json.dumps(matrix)}")
           PYTHON
   build-matrix:
@@ -73,7 +79,7 @@ jobs:
           TOOLCHAIN_TARGET: ${{ matrix.target }}
           TOOLCHAIN_VARIANT: ${{ matrix.variant }}
           TOOLCHAIN_ARCHIVE: ${{ matrix.toolchain }}
-          TOOLCHAIN_SHA256: ${{ matrix.toolchain_sha256 }}
+          TOOLCHAIN_SHA256S: ${{ matrix.toolchain_sha256s }}
         run: |
           set -eu
           archive=toolchain.tar.zst
@@ -82,10 +88,15 @@ jobs:
           for host in downloads.openwrt.org mirror-03.infra.openwrt.org downloads.openwrt.org mirror-03.infra.openwrt.org; do
             if curl --fail --silent --show-error --location --connect-timeout 10 --max-time 240 \
               --continue-at - "https://$host/$path" -o "$archive"; then
-              if printf '%s  %s\n' "$TOOLCHAIN_SHA256" "$archive" | sha256sum -c -; then
-                verified=1
-                break
-              fi
+              digest=$(sha256sum "$archive" | cut -d ' ' -f 1)
+              case " $TOOLCHAIN_SHA256S " in
+                *" $digest "*)
+                  printf 'Verified %s SHA-256 %s\n' "$TOOLCHAIN_ARCHIVE" "$digest"
+                  verified=1
+                  break
+                  ;;
+              esac
+              printf 'No catalog supplied SHA-256 %s for %s.\n' "$digest" "$TOOLCHAIN_ARCHIVE" >&2
               rm -f "$archive"
             elif [ -f "$archive" ]; then
               printf 'Retained %s bytes for the next download attempt.\n' "$(stat -c %s "$archive")"
