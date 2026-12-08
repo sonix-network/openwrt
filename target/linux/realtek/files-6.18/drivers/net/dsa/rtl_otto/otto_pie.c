@@ -2366,17 +2366,8 @@ void otto_pie_930x_rule_dump_raw(u32 r[])
 		 r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
 	pr_debug("r 8 - 15: %08x %08x %08x %08x %08x %08x %08x %08x\n",
 		 r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[15]);
-	pr_debug("r 16 - 18: %08x %08x %08x\n", r[16], r[17], r[18]);
-	pr_debug("Match  : %08x %08x %08x %08x %08x %08x\n", r[0], r[1], r[2], r[3], r[4], r[5]);
-	pr_debug("Fixed  : %06x\n", r[6] >> 8);
-	pr_debug("Match M: %08x %08x %08x %08x %08x %08x\n",
-		 (r[6] << 24) | (r[7] >> 8), (r[7] << 24) | (r[8] >> 8), (r[8] << 24) | (r[9] >> 8),
-		 (r[9] << 24) | (r[10] >> 8), (r[10] << 24) | (r[11] >> 8),
-		 (r[11] << 24) | (r[12] >> 8));
-	pr_debug("R[13]:   %08x\n", r[13]);
-	pr_debug("Fixed M: %06x\n", ((r[12] << 16) | (r[13] >> 16)) & 0xffffff);
-	pr_debug("Valid / not / and1 / and2 : %1x\n", (r[13] >> 12) & 0xf);
-	pr_debug("r 13-16: %08x %08x %08x %08x\n", r[13], r[14], r[15], r[16]);
+	pr_debug("r 16 - 21: %08x %08x %08x %08x %08x %08x\n",
+		 r[16], r[17], r[18], r[19], r[20], r[21]);
 }
 
 int otto_pie_930x_rule_write(struct otto_dsa_priv *priv, int idx, struct pie_rule *pr)
@@ -2750,11 +2741,11 @@ static enum rtl931x_template_field_id rtl931x_fixed_templates[RTL931X_N_FIXED_TE
 	},
 };
 
-static void otto_pie_931x_lookup_enable(struct otto_dsa_priv *priv, int index)
+static int otto_pie_931x_lookup_enable(struct otto_dsa_priv *priv, int index)
 {
 	int block = index / PIE_BLOCK_SIZE;
 
-	regmap_write_bits(priv->map, RTL931X_PIE_BLK_LOOKUP_CTRL, BIT(block), BIT(block));
+	return regmap_write_bits(priv->map, RTL931X_PIE_BLK_LOOKUP_CTRL, BIT(block), BIT(block));
 }
 
 /* Fills the data in the intermediate representation in the pie_rule structure
@@ -2774,12 +2765,12 @@ static int otto_pie_931x_data_fill(enum rtl931x_template_field_id field_type, st
 
 	switch (field_type) {
 	case RTL931X_TEMPLATE_FIELD_SPM0:
-		*data = pr->spm;
-		*data_m = pr->spm_m;
-		break;
 	case RTL931X_TEMPLATE_FIELD_SPM1:
-		*data = pr->spm >> 16;
-		*data_m = pr->spm_m >> 16;
+	case RTL931X_TEMPLATE_FIELD_SPM2:
+	case RTL931X_TEMPLATE_FIELD_SPM3:
+		word = field_type - RTL931X_TEMPLATE_FIELD_SPM0;
+		*data = pr->spm >> (16 * word);
+		*data_m = pr->spm_m >> (16 * word);
 		break;
 	case RTL931X_TEMPLATE_FIELD_OTAG:
 		*data = pr->otag;
@@ -2926,20 +2917,14 @@ static int otto_pie_931x_data_fill(enum rtl931x_template_field_id field_type, st
  */
 static void otto_pie_931x_write_templated(u32 r[], struct pie_rule *pr, enum rtl931x_template_field_id t[])
 {
-	for (int i = 0; i < N_FIXED_FIELDS; i++) {
+	for (int i = 0; i < N_FIXED_FIELDS_RTL931X; i++) {
 		u16 data, data_m;
 
 		otto_pie_931x_data_fill(t[i], pr, &data, &data_m);
 
-		/* On the RTL9300, the mask fields are not word aligned! */
-		if (!(i % 2)) {
-			r[5 - i / 2] = data;
-			r[12 - i / 2] |= ((u32)data_m << 8);
-		} else {
-			r[5 - i / 2] |= ((u32)data) << 16;
-			r[12 - i / 2] |= ((u32)data_m) << 24;
-			r[11 - i / 2] |= ((u32)data_m) >> 8;
-		}
+		/* Field 0 starts at word 6 bit 0, and its mask at word 14 bit 16. */
+		r[6 - i / 2] |= (u32)data << (16 * (i % 2));
+		r[14 - (i + 1) / 2] |= (u32)data_m << (16 * ((i + 1) % 2));
 	}
 }
 
@@ -3084,36 +3069,33 @@ static void otto_pie_931x_rule_dump_raw(u32 r[])
 
 int otto_pie_931x_rule_write(struct otto_dsa_priv *priv, int idx, struct pie_rule *pr)
 {
-	int tbl = otto_table_acquire(RTL9310_TBL_IACL);
-	u32 r[22];
+	u32 r[22] = {};
 	int block = idx / PIE_BLOCK_SIZE;
-	u32 t_select;
+	int ret, tbl;
 
-	regmap_read(priv->map, RTL931X_PIE_BLK_TMPLTE_CTRL(block), &t_select);
+	if (pr->valid) {
+		u32 t_select, template;
 
-	pr_debug("%s: %d, t_select: %08x\n", __func__, idx, t_select);
+		ret = regmap_read(priv->map, RTL931X_PIE_BLK_TMPLTE_CTRL(block), &t_select);
+		if (ret)
+			return ret;
+		template = (t_select >> (pr->tid * 4)) & 0xf;
+		if (template >= ARRAY_SIZE(rtl931x_fixed_templates))
+			return -EINVAL;
 
-	for (int i = 0; i < 22; i++)
-		r[i] = 0;
-
-	if (!pr->valid) {
-		__otto_table_write(tbl, idx, &r);
-		otto_table_release(tbl);
-		return 0;
+		otto_pie_931x_write_fixed_fields(r, pr);
+		otto_pie_931x_write_templated(r, pr, rtl931x_fixed_templates[template]);
+		otto_pie_931x_write_action(r, pr);
+		otto_pie_931x_rule_dump_raw(r);
 	}
-	otto_pie_931x_write_fixed_fields(r, pr);
 
-	pr_debug("%s: template %d\n", __func__, (t_select >> (pr->tid * 4)) & 0xf);
-	otto_pie_931x_write_templated(r, pr, rtl931x_fixed_templates[(t_select >> (pr->tid * 4)) & 0xf]);
-
-	otto_pie_931x_write_action(r, pr);
-
-	otto_pie_931x_rule_dump_raw(r);
-
-	__otto_table_write(tbl, idx, &r);
+	tbl = otto_table_acquire(RTL9310_TBL_IACL);
+	if (tbl < 0)
+		return tbl;
+	ret = __otto_table_write(tbl, idx, &r);
 	otto_table_release(tbl);
 
-	return 0;
+	return ret;
 }
 
 static bool otto_pie_931x_templ_has(int t, enum rtl931x_template_field_id field_type)
@@ -3171,6 +3153,14 @@ static int otto_pie_931x_verify_template(struct otto_dsa_priv *priv,
 	if (pr->dport_m && !otto_pie_931x_templ_has(t, RTL931X_TEMPLATE_FIELD_L4_DPORT))
 		return -1;
 
+	if (pr->spm_m) {
+		for (int word = 0; word < 4; word++) {
+			if ((u16)(pr->spm_m >> (16 * word)) &&
+			    !otto_pie_931x_templ_has(t, RTL931X_TEMPLATE_FIELD_SPM0 + word))
+				return -1;
+		}
+	}
+
 	/* TODO: Check more */
 
 	return otto_pie_find_free_slot(priv, block);
@@ -3178,29 +3168,31 @@ static int otto_pie_931x_verify_template(struct otto_dsa_priv *priv,
 
 int otto_pie_931x_rule_add(struct otto_dsa_priv *priv, struct pie_rule *pr)
 {
-	u32 t_select;
-	int idx, block, j;
+	int idx, block, j, ret;
 	int min_block = 0;
 	int max_block = priv->r->n_pie_blocks / 2;
 
-	if (pr->is_egress) {
+	/* The second half of the blocks uses IACL, as configured by pie_init. */
+	if (pr->is_egress || pr->phase == PHASE_IACL) {
 		min_block = max_block;
 		max_block = priv->r->n_pie_blocks;
 	}
 	pr_debug("In %s\n", __func__);
 
-	mutex_lock(&priv->pie_mutex);
+	guard(mutex)(&priv->pie_mutex);
 
 	for (block = min_block; block < max_block; block++) {
+		u32 t_select;
+
+		ret = regmap_read(priv->map, RTL931X_PIE_BLK_TMPLTE_CTRL(block), &t_select);
+		if (ret)
+			return ret;
+
 		for (j = 0; j < 2; j++) {
-			int t;
+			u32 t = (t_select >> (j * 4)) & 0xf;
 
-			regmap_read(priv->map, RTL931X_PIE_BLK_TMPLTE_CTRL(block), &t_select);
-			t = (t_select >> (j * 4)) & 0xf;
-
-			pr_debug("Testing block %d, template %d, template id %d\n", block, j, t);
-			pr_debug("%s: %08x\n",
-				 __func__, t_select);
+			if (t >= ARRAY_SIZE(rtl931x_fixed_templates))
+				continue;
 			idx = otto_pie_931x_verify_template(priv, pr, t, block);
 			if (idx >= 0)
 				break;
@@ -3209,25 +3201,30 @@ int otto_pie_931x_rule_add(struct otto_dsa_priv *priv, struct pie_rule *pr)
 			break;
 	}
 
-	if (block >= max_block) {
-		mutex_unlock(&priv->pie_mutex);
+	if (block >= max_block)
 		return -EOPNOTSUPP;
-	}
 
 	pr_debug("Using block: %d, index %d, template-id %d\n", block, idx, j);
-	set_bit(idx, priv->pie_use_bm);
+	ret = otto_pie_931x_lookup_enable(priv, idx);
+	if (ret)
+		return ret;
 
 	pr->valid = true;
 	pr->tid = j;  /* Mapped to template number */
 	pr->tid_m = 0x1;
 	pr->id = idx;
 
-	otto_pie_931x_lookup_enable(priv, idx);
-	otto_pie_931x_rule_write(priv, idx, pr);
+	ret = otto_pie_931x_rule_write(priv, idx, pr);
+	if (ret) {
+		pr->valid = false;
+		/* Do not reuse the slot if a failed write cannot be cleared. */
+		if (otto_pie_931x_rule_write(priv, idx, pr))
+			set_bit(idx, priv->pie_use_bm);
+	} else {
+		set_bit(idx, priv->pie_use_bm);
+	}
 
-	mutex_unlock(&priv->pie_mutex);
-
-	return 0;
+	return ret;
 }
 
 /* Delete a range of Packet Inspection Engine rules */

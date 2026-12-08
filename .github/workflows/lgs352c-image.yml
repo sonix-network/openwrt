@@ -2,6 +2,20 @@ name: Build LGS352C image
 
 on:
   workflow_dispatch:
+    inputs:
+      layout:
+        description: NAND layout to build
+        type: choice
+        default: stock
+        options:
+          - stock
+          - full-nand
+  workflow_call:
+    inputs:
+      release_version:
+        description: Version assigned by the release workflow
+        type: string
+        required: true
   push:
     branches:
       - ci/lgs352c-nand
@@ -12,6 +26,9 @@ permissions:
 jobs:
   build:
     runs-on: self-hosted
+    env:
+      LGS352C_DEVICE: ${{ (inputs.release_version != '' || inputs.layout == 'full-nand' || (inputs.layout == '' && startsWith(github.ref_name, 'ci/lgs352c-full-nand'))) && 'linksys_lgs352c-full-nand' || 'linksys_lgs352c' }}
+      LGS352C_RELEASE_VERSION: ${{ inputs.release_version }}
     steps:
       - uses: actions/checkout@v7
       - name: Configure LGS352C build
@@ -19,10 +36,17 @@ jobs:
           set -eu
           ./sonix/prepare-lgs352c-feeds.sh
           cp sonix/diffconfig-linksys_lgs352c .config
+          sed -i "s/^CONFIG_TARGET_realtek_rtl931x_nand_DEVICE_linksys_lgs352c=y$/CONFIG_TARGET_realtek_rtl931x_nand_DEVICE_${LGS352C_DEVICE}=y/" .config
           cat sonix/overrides >> .config
-          sed -i "s/SONIX-GIT/SONIX-ci.${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}/g" .config
+          if [ -n "$LGS352C_RELEASE_VERSION" ]; then
+            printf '%s\n' "$LGS352C_RELEASE_VERSION" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}\.[0-9]+$'
+            version="$LGS352C_RELEASE_VERSION"
+          else
+            version="ci.${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}"
+          fi
+          sed -i "s/SONIX-GIT/SONIX-${version}/g" .config
           make defconfig
-          grep -qx CONFIG_TARGET_realtek_rtl931x_nand_DEVICE_linksys_lgs352c=y .config
+          grep -qx "CONFIG_TARGET_realtek_rtl931x_nand_DEVICE_${LGS352C_DEVICE}=y" .config
       - name: Build firmware
         run: |
           make -j"$(nproc)" download
@@ -31,26 +55,36 @@ jobs:
         run: |
           cd bin/targets/realtek/rtl931x_nand
           for package in python3 openssh-server openssh-sftp-server sudo frr nginx-luci-jwt-auth prometheus-node-exporter; do
-            grep -E "^${package} " *linksys_lgs352c.manifest
+            grep -E "^${package} " *-"$LGS352C_DEVICE".manifest
           done
+          if [ "$LGS352C_DEVICE" = linksys_lgs352c-full-nand ]; then
+            for package in ustp tc-tiny kmod-sched-flower; do
+              grep -q "^${package} " *-"$LGS352C_DEVICE".manifest
+            done
+          fi
       - name: Check NAND image sizes
         run: |
           set -euo pipefail
           cd bin/targets/realtek/rtl931x_nand
-          python3 - *linksys_lgs352c*sysupgrade.bin <<'PYTHON'
+          python3 - "$LGS352C_DEVICE" *-"$LGS352C_DEVICE"-squashfs-sysupgrade.bin <<'PYTHON'
           import sys
           import tarfile
 
-          image, = sys.argv[1:]
-          # The two concatenated UBI regions total 29 MiB (232 physical blocks).
-          # Allow two NAND pages per block for UBI headers, four blocks for
-          # UBI housekeeping, five for bad blocks (20 per 1024), and at
-          # least 24 logical blocks for the writable rootfs_data volume.
+          device, image = sys.argv[1:]
+          ubi_blocks, bad_blocks = {
+              "linksys_lgs352c": (232, 5),
+              "linksys_lgs352c-full-nand": (944, 20),
+          }[device]
+          # Two pages per block for UBI headers, four blocks for housekeeping,
+          # the bad-block allowance, and 24 logical blocks for rootfs_data.
           leb_size = 128 * 1024 - 2 * 2048
-          root_limit = (232 - 4 - 5 - 24) * leb_size
+          root_limit = (ubi_blocks - 4 - bad_blocks - 24) * leb_size
           with tarfile.open(image, "r:") as archive:
+              control = archive.extractfile(f"sysupgrade-{device}/CONTROL")
+              if control.read().strip() != f"BOARD={device}".encode():
+                  sys.exit("Unexpected sysupgrade board")
               for name, limit in (("kernel", 10 * 1024**2), ("root", root_limit)):
-                  member = archive.getmember(f"sysupgrade-linksys_lgs352c/{name}")
+                  member = archive.getmember(f"sysupgrade-{device}/{name}")
                   print(f"{name}: {member.size} bytes, budget {limit} bytes")
                   if not member.isfile() or not 0 < member.size <= limit:
                       sys.exit(f"Invalid {name} payload size")
@@ -59,14 +93,21 @@ jobs:
         run: |
           set -eu
           mkdir firmware
-          test -f bin/targets/realtek/rtl931x_nand/*linksys_lgs352c*sysupgrade.bin
-          cp bin/targets/realtek/rtl931x_nand/*linksys_lgs352c* firmware/
+          test -f bin/targets/realtek/rtl931x_nand/*-"$LGS352C_DEVICE"-squashfs-sysupgrade.bin
+          cp bin/targets/realtek/rtl931x_nand/*-"$LGS352C_DEVICE"-* firmware/
+          cp bin/targets/realtek/rtl931x_nand/*-"$LGS352C_DEVICE".manifest firmware/
           cp bin/targets/realtek/rtl931x_nand/profiles.json firmware/
           cp .config firmware/build.config
           cd firmware
-          sha256sum * > SHA256SUMS
+          if [ -n "$LGS352C_RELEASE_VERSION" ]; then
+            mv build.config openwrt-realtek-rtl931x_nand.config
+            mv profiles.json openwrt-realtek-rtl931x_nand.json
+            sha256sum openwrt-* > openwrt-realtek-rtl931x_nand.sha256sums
+          else
+            sha256sum * > SHA256SUMS
+          fi
       - uses: actions/upload-artifact@v7
         with:
-          name: lgs352c-firmware
+          name: ${{ inputs.release_version != '' && 'bin-realtek-rtl931x_nand' || 'lgs352c-firmware' }}
           path: firmware/
           if-no-files-found: error

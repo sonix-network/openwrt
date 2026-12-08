@@ -44,7 +44,7 @@
 		};
 	};
 
-	ubi-concat {
+	lgs_ubi_concat: ubi-concat {
 		compatible = "mtd-concat";
 		devices = <&ubiconcat0 &ubiconcat1>;
 
@@ -119,7 +119,7 @@
 		nand-ecc-algo = "bch";
 		nand-ecc-placement = "oob";
 
-		partitions {
+		lgs_nand_partitions: partitions {
 			compatible = "fixed-partitions";
 			#address-cells = <1>;
 			#size-cells = <1>;

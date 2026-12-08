@@ -20,6 +20,7 @@
 #define RTPCS_MAX_LINKS_PER_SDS			8
 #define RTPCS_930X_RXCAL_START_MS		200
 #define RTPCS_931X_RXCAL_START_MS		50
+#define RTPCS_931X_XSG_RESTART_MS		3000
 #define RTPCS_RXCAL_POLL_MS			500
 #define RTPCS_RXCAL_MAX_TRIES			3
 #define RTPCS_RXCAL_RETRY_MS			1000
@@ -251,6 +252,7 @@ enum rtpcs_page {
 
 #define SDS_EXT_REG29			0x1d
 #define  RTL93XX_XSG_LINK_STS		GENMASK(8, 0)
+#define  RTL931X_XSG_RX_LINK		BIT(11)
 
 /* PAGE_FIB_EXT */
 
@@ -596,6 +598,7 @@ enum rtpcs_rx_phase {
 	RTPCS_RX_PHASE_IDLE = 0,
 	RTPCS_RX_PHASE_CALIBRATION,
 	RTPCS_RX_PHASE_MONITORING,
+	RTPCS_RX_PHASE_RESTART,
 };
 
 struct rtpcs_ctrl;
@@ -666,6 +669,7 @@ struct rtpcs_serdes {
 	enum rtpcs_sds_mode hw_mode;
 	enum rtpcs_sds_usxgmii_submode usxgmii_submode;
 	enum rtpcs_sds_attachment attachment;
+	unsigned int xsgmii_neg_mode;
 	u8 id;
 	u8 num_of_links;
 	bool first_start;
@@ -1140,6 +1144,28 @@ static int rtpcs_sds_set_hw_mode(struct rtpcs_serdes *sds, enum rtpcs_sds_mode h
 	rtpcs_sds_set_cached_mode(sds, hw_mode, submode);
 
 	return 0;
+}
+
+static int rtpcs_sds_start(struct rtpcs_serdes *sds, enum rtpcs_sds_mode hw_mode,
+			   enum rtpcs_sds_usxgmii_submode submode)
+{
+	int ret;
+
+	ret = sds->ops->config_hw_mode(sds, hw_mode);
+	if (ret < 0)
+		return ret;
+
+	if (sds->ops->config_attachment && hw_mode != RTPCS_SDS_MODE_OFF) {
+		ret = sds->ops->config_attachment(sds, sds->attachment, hw_mode);
+		if (ret < 0)
+			return ret;
+	}
+
+	ret = rtpcs_sds_set_hw_mode(sds, hw_mode, submode);
+	if (ret < 0)
+		return ret;
+
+	return sds->ops->activate(sds);
 }
 
 /* Variant-specific functions */
@@ -1731,14 +1757,18 @@ static int rtpcs_93xx_sds_set_autoneg(struct rtpcs_serdes *sds, unsigned int neg
 				      const unsigned long *advertising)
 {
 	u16 an_en, en_val;
+	int ret;
 
 	switch (sds->hw_mode) {
 	case RTPCS_SDS_MODE_XSGMII:
 		en_val = (neg_mode == PHYLINK_PCS_NEG_INBAND_ENABLED) ?
 			 RTL93XX_SDS_FRC_AN_UNFORCED : RTL93XX_SDS_FRC_AN_FORCE_OFF;
 
-		return rtpcs_sds_xsg_write_mask(sds, PAGE_SDS, SDS_REG02,
-						RTL93XX_SDS_FRC_AN, en_val);
+		ret = rtpcs_sds_xsg_write_mask(sds, PAGE_SDS, SDS_REG02,
+					       RTL93XX_SDS_FRC_AN, en_val);
+		if (ret >= 0)
+			sds->xsgmii_neg_mode = neg_mode;
+		return ret;
 
 	case RTPCS_SDS_MODE_USXGMII:
 		/* forced USXGMII link not supported yet, always turn on USXGMII-AN */
@@ -2193,6 +2223,20 @@ static void rtpcs_93xx_rx_cali_work_handler(struct work_struct *work)
 	dev_dbg(sds->ctrl->dev,
 		"SerDes %u: RX calibration worker entered, mode=%u phase=%u\n",
 		sds->id, sds->hw_mode, sds->rx_phase);
+	if (sds->rx_phase == RTPCS_RX_PHASE_RESTART) {
+		ret = rtpcs_sds_start(sds, sds->hw_mode, sds->usxgmii_submode);
+		if (ret >= 0)
+			ret = sds->ops->set_autoneg(sds, sds->xsgmii_neg_mode, NULL);
+		if (ret < 0) {
+			dev_err_ratelimited(sds->ctrl->dev, "SerDes %u: XSGMII restart failed: %d\n",
+					    sds->id, ret);
+			schedule_delayed_work(&sds->cali_work,
+					      msecs_to_jiffies(RTPCS_RXMON_RECOVERY_MS));
+		} else {
+			rtpcs_93xx_sds_arm_rxcal(sds, RTPCS_931X_RXCAL_START_MS);
+		}
+		goto unlock;
+	}
 	if (sds->rx_phase != RTPCS_RX_PHASE_CALIBRATION)
 		goto unlock;
 
@@ -2226,7 +2270,7 @@ unlock:
 static void rtpcs_93xx_rx_linkmon_work_handler(struct work_struct *work)
 {
 	struct rtpcs_serdes *sds;
-	int link;
+	int link, ret;
 
 	sds = container_of(to_delayed_work(work), struct rtpcs_serdes, linkmon_work);
 
@@ -2262,9 +2306,14 @@ static void rtpcs_93xx_rx_linkmon_work_handler(struct work_struct *work)
 	dev_dbg(sds->ctrl->dev,
 		"SerDes %u: RX link loss confirmed; restoring baseline and rearming calibration\n",
 		sds->id);
-	sds->ops->post_config(sds, sds->hw_mode);
+	ret = sds->ops->post_config(sds, sds->hw_mode);
 	sds->rxmon_recovery_after = get_jiffies_64() +
 				    msecs_to_jiffies(RTPCS_RXMON_RECOVERY_MS);
+	if (ret < 0) {
+		dev_err_ratelimited(sds->ctrl->dev, "SerDes %u: RX recovery failed: %d\n",
+				    sds->id, ret);
+		goto rearm;
+	}
 	goto unlock;
 
 rearm:
@@ -3683,6 +3732,10 @@ static int rtpcs_931x_sds_get_xsgmii_link(struct rtpcs_serdes *sds)
 			return val;
 		if ((val & RTL93XX_XSG_LINK_STS) != RTL93XX_XSG_LINK_STS)
 			return 0;
+
+		/* Channel sync can persist while the receiver has lost link. */
+		if (!(val & RTL931X_XSG_RX_LINK))
+			return 0;
 	}
 
 	return 1;
@@ -4580,6 +4633,7 @@ static int rtpcs_931x_sds_rx_calibrate(struct rtpcs_serdes *sds)
 static int rtpcs_931x_sds_post_config(struct rtpcs_serdes *sds, enum rtpcs_sds_mode hw_mode)
 {
 	bool needs_rxcal;
+	int ret;
 
 	if (sds->type != RTPCS_SDS_TYPE_10G || sds->attachment == RTPCS_SDS_ATTACH_NONE)
 		return 0;
@@ -4587,6 +4641,20 @@ static int rtpcs_931x_sds_post_config(struct rtpcs_serdes *sds, enum rtpcs_sds_m
 	    hw_mode != RTPCS_SDS_MODE_XSGMII &&
 	    hw_mode != RTPCS_SDS_MODE_USXGMII)
 		return 0;
+
+	if (hw_mode == RTPCS_SDS_MODE_XSGMII && sds->attachment == RTPCS_SDS_ATTACH_PHY &&
+	    sds->rx_phase == RTPCS_RX_PHASE_MONITORING) {
+		/* LEQ recalibration alone can leave a stalled XSGMII receiver down. */
+		ret = sds->ops->deactivate(sds);
+		if (ret < 0)
+			return ret;
+
+		WRITE_ONCE(sds->rx_phase, RTPCS_RX_PHASE_RESTART);
+		mod_delayed_work(system_wq, &sds->cali_work,
+				 msecs_to_jiffies(RTPCS_931X_XSG_RESTART_MS));
+		dev_dbg(sds->ctrl->dev, "SerDes %u: restarting stalled XSGMII lane\n", sds->id);
+		return 0;
+	}
 
 	needs_rxcal = sds->attachment == RTPCS_SDS_ATTACH_PHY ||
 		      hw_mode == RTPCS_SDS_MODE_10GBASER;
@@ -4945,6 +5013,13 @@ static void rtpcs_pcs_get_state_10gr(struct rtpcs_serdes *sds,
 	state->duplex = DUPLEX_FULL;
 }
 
+static bool rtpcs_sds_rx_reconfiguring(struct rtpcs_serdes *sds)
+{
+	enum rtpcs_rx_phase phase = READ_ONCE(sds->rx_phase);
+
+	return phase == RTPCS_RX_PHASE_CALIBRATION || phase == RTPCS_RX_PHASE_RESTART;
+}
+
 /* Decode the Clause 37 and 10GBase-R modes directly, use the MAC-side mirror otherwise. */
 static void rtpcs_pcs_get_state(struct phylink_pcs *pcs, unsigned int neg_mode,
 				struct phylink_link_state *state)
@@ -4962,11 +5037,11 @@ static void rtpcs_pcs_get_state(struct phylink_pcs *pcs, unsigned int neg_mode,
 		state->pause &= ~(MLO_PAUSE_RX | MLO_PAUSE_TX);
 	}
 
-	if (READ_ONCE(sds->rx_phase) == RTPCS_RX_PHASE_CALIBRATION)
+	if (rtpcs_sds_rx_reconfiguring(sds))
 		return;
 
 	mutex_lock(&ctrl->lock);
-	if (sds->rx_phase == RTPCS_RX_PHASE_CALIBRATION)
+	if (rtpcs_sds_rx_reconfiguring(sds))
 		goto unlock;
 
 	switch (sds->hw_mode) {
@@ -5131,21 +5206,7 @@ static int rtpcs_pcs_config(struct phylink_pcs *pcs, unsigned int neg_mode,
 			if (ret < 0)
 				return ret;
 
-			ret = sds->ops->config_hw_mode(sds, hw_mode);
-			if (ret < 0)
-				return ret;
-
-			if (sds->ops->config_attachment && hw_mode != RTPCS_SDS_MODE_OFF) {
-				ret = sds->ops->config_attachment(sds, sds->attachment, hw_mode);
-				if (ret < 0)
-					return ret;
-			}
-
-			ret = rtpcs_sds_set_hw_mode(sds, hw_mode, submode);
-			if (ret < 0)
-				return ret;
-
-			ret = sds->ops->activate(sds);
+			ret = rtpcs_sds_start(sds, hw_mode, submode);
 			if (ret < 0)
 				return ret;
 		} else if (attachment_changed) {
@@ -5157,7 +5218,13 @@ static int rtpcs_pcs_config(struct phylink_pcs *pcs, unsigned int neg_mode,
 				sds->id, phy_modes(interface));
 		}
 
-		changed = sds->ops->set_autoneg(sds, neg_mode, advertising);
+		if (sds->rx_phase == RTPCS_RX_PHASE_RESTART) {
+			/* The restart worker will apply the latest request after power-up. */
+			sds->xsgmii_neg_mode = neg_mode;
+			changed = 0;
+		} else {
+			changed = sds->ops->set_autoneg(sds, neg_mode, advertising);
+		}
 		if (changed < 0)
 			return changed;
 

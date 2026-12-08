@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: (GPL-2.0-or-later or MIT)
+
+#include "rtl9311_linksys_lgs352c.dts"
+
+/ {
+	compatible = "linksys,lgs352c-full-nand", "linksys,lgs352c", "realtek,rtl9311-soc";
+
+	chosen {
+		bootargs = "earlycon ubi.mtd=ubi-full";
+	};
+};
+
+&lgs_nand_partitions {
+	/delete-node/ partition@0;
+	/delete-node/ partition@4a00000;
+	/delete-node/ partition@5e00000;
+	/delete-node/ partition@7300000;
+
+	ubi_lower: partition@0 {
+		label = "ubi-lower";
+		reg = <0x00000000 0x04000000>;
+	};
+
+	/* Keep the kernel at the bootloader's existing slot-0 address. */
+	ubi_upper: partition@4a00000 {
+		label = "ubi-upper";
+		reg = <0x04a00000 0x03600000>;
+	};
+};
+
+&lgs_ubi_concat {
+	devices = <&ubi_lower &ubi_upper>;
+
+	partitions {
+		partition@0 {
+			label = "ubi-full";
+			reg = <0x00000000 0x07600000>;
+		};
+	};
+};

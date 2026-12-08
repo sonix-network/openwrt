@@ -32,20 +32,42 @@ jobs:
       - name: Prepare toolchains
         id: toolchain
         run: |
-          set -xeuo pipefail
-          ver_octeon=$(curl -s https://downloads.openwrt.org/snapshots/targets/octeon/generic/sha256sums | awk '/openwrt-toolchain/ {print $2}' | sed -s 's/*//')
-          ver_x86=$(curl -s https://downloads.openwrt.org/snapshots/targets/x86/64/sha256sums | awk '/openwrt-toolchain/ {print $2}' | sed -s 's/*//')
-          echo "Latest toolchain available for Octeon is ${ver_octeon}"
-          echo "Latest toolchain available for x86_64 is ${ver_x86}"
-          echo "matrix=[" \
-            "{\"target\": \"octeon\", \"variant\": \"generic\", \"toolchain\": \"${ver_octeon}\"}," \
-            "{\"target\": \"x86\", \"variant\": \"64\", \"toolchain\": \"${ver_x86}\"}" \
-            "]" >> "$GITHUB_OUTPUT"
+          set -eu
+          python3 - <<'PYTHON' >> "$GITHUB_OUTPUT"
+          import json
+          import re
+          import subprocess
+
+          hosts = ("downloads.openwrt.org", "mirror-03.infra.openwrt.org")
+          matrix = []
+          for target, variant in (("octeon", "generic"), ("x86", "64")):
+              filename = rf"openwrt-toolchain-{target}-{variant}_[A-Za-z0-9._-]+\.Linux-x86_64\.tar\.zst"
+              entries = []
+              for host in hosts:
+                  url = f"https://{host}/snapshots/targets/{target}/{variant}/"
+                  result = subprocess.run(
+                      ["curl", "--fail", "--silent", "--show-error", "--location",
+                       "--connect-timeout", "8", "--max-time", "25", "--retry", "1", url],
+                      text=True, capture_output=True,
+                  )
+                  rows = re.findall(rf'<a href="({filename})">[^<]*</a></td>\s*'
+                                    r'<td class="sh">([0-9a-f]{64})</td>', result.stdout)
+                  if result.returncode == 0 and len(rows) == 1:
+                      entries.append(rows[0])
+              if not entries:
+                  raise SystemExit(f"No OpenWrt catalog published a toolchain digest for {target}/{variant}")
+              archive = entries[0][0]
+              digests = sorted({digest for name, digest in entries if name == archive})
+              matrix.append({"target": target, "variant": variant,
+                             "toolchain": archive, "toolchain_sha256s": " ".join(digests)})
+          print(f"matrix={json.dumps(matrix)}")
+          PYTHON
   build-matrix:
     name: Build
     needs: setup
     runs-on: self-hosted
     strategy:
+      fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.setup.outputs.matrix) }}
     steps:
@@ -53,12 +75,19 @@ jobs:
         uses: actions/checkout@v7
       - name: Setup toolchain
         id: toolchain
+        env:
+          TOOLCHAIN_TARGET: ${{ matrix.target }}
+          TOOLCHAIN_VARIANT: ${{ matrix.variant }}
+          TOOLCHAIN_ARCHIVE: ${{ matrix.toolchain }}
+          TOOLCHAIN_SHA256S: ${{ matrix.toolchain_sha256s }}
         run: |
-          set -xeuo pipefail
-          curl "https://downloads.openwrt.org/snapshots/targets/${{ matrix.target }}/${{ matrix.variant }}/${{ matrix.toolchain }}" -o toolchain.tar.zst
+          set -eu
+          archive=toolchain.tar.zst
+          path="snapshots/targets/$TOOLCHAIN_TARGET/$TOOLCHAIN_VARIANT/$TOOLCHAIN_ARCHIVE"
+          python3 scripts/download-release-toolchain.py "$path" "$TOOLCHAIN_SHA256S" "$archive"
           mkdir -p toolchain/
           tar -C toolchain/ -xf toolchain.tar.zst '*/toolchain-*/' --strip-components=2
-          rm -f toolchain_*.tar.zst
+          rm -f toolchain.tar.zst
       - name: Fetch feeds
         id: feeds
         run: |
@@ -118,6 +147,14 @@ jobs:
           path: logs/**
           if-no-files-found: error
           retention-days: 90
+  build-lgs352c:
+    name: Build LGS352C Full NAND
+    needs: setup
+    permissions:
+      contents: read
+    uses: ./.github/workflows/lgs352c-image.yml
+    with:
+      release_version: ${{ needs.setup.outputs.version_number }}
   # Publish the build as a pre-release first; the smoke test promotes it to a
   # full release only if the vEdge 1000 actually boots (see smoke-test/promote).
   release:
@@ -126,6 +163,7 @@ jobs:
     needs:
       - setup
       - build-matrix
+      - build-lgs352c
     steps:
       - name: Retrieve Artifacts
         uses: actions/download-artifact@v8
