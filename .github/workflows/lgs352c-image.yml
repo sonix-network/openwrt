@@ -2,10 +2,23 @@ name: Build LGS352C image
 
 on:
   workflow_dispatch:
+    inputs:
+      layout:
+        description: NAND layout to build
+        type: choice
+        default: stock
+        options:
+          - stock
+          - full-nand
+  workflow_call:
+    inputs:
+      release_version:
+        description: Version assigned by the release workflow
+        type: string
+        required: true
   push:
     branches:
       - ci/lgs352c-nand
-      - ci/lgs352c-full-nand
 
 permissions:
   contents: read
@@ -14,7 +27,8 @@ jobs:
   build:
     runs-on: self-hosted
     env:
-      LGS352C_DEVICE: ${{ github.ref_name == 'ci/lgs352c-full-nand' && 'linksys_lgs352c-full-nand' || 'linksys_lgs352c' }}
+      LGS352C_DEVICE: ${{ (inputs.release_version != '' || inputs.layout == 'full-nand' || (inputs.layout == '' && startsWith(github.ref_name, 'ci/lgs352c-full-nand'))) && 'linksys_lgs352c-full-nand' || 'linksys_lgs352c' }}
+      LGS352C_RELEASE_VERSION: ${{ inputs.release_version }}
     steps:
       - uses: actions/checkout@v7
       - name: Configure LGS352C build
@@ -24,7 +38,13 @@ jobs:
           cp sonix/diffconfig-linksys_lgs352c .config
           sed -i "s/^CONFIG_TARGET_realtek_rtl931x_nand_DEVICE_linksys_lgs352c=y$/CONFIG_TARGET_realtek_rtl931x_nand_DEVICE_${LGS352C_DEVICE}=y/" .config
           cat sonix/overrides >> .config
-          sed -i "s/SONIX-GIT/SONIX-ci.${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}/g" .config
+          if [ -n "$LGS352C_RELEASE_VERSION" ]; then
+            printf '%s\n' "$LGS352C_RELEASE_VERSION" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}\.[0-9]+$'
+            version="$LGS352C_RELEASE_VERSION"
+          else
+            version="ci.${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}"
+          fi
+          sed -i "s/SONIX-GIT/SONIX-${version}/g" .config
           make defconfig
           grep -qx "CONFIG_TARGET_realtek_rtl931x_nand_DEVICE_${LGS352C_DEVICE}=y" .config
       - name: Build firmware
@@ -37,6 +57,11 @@ jobs:
           for package in python3 openssh-server openssh-sftp-server sudo frr nginx-luci-jwt-auth prometheus-node-exporter; do
             grep -E "^${package} " *-"$LGS352C_DEVICE".manifest
           done
+          if [ "$LGS352C_DEVICE" = linksys_lgs352c-full-nand ]; then
+            for package in ustp tc-tiny kmod-sched-flower; do
+              grep -q "^${package} " *-"$LGS352C_DEVICE".manifest
+            done
+          fi
       - name: Check NAND image sizes
         run: |
           set -euo pipefail
@@ -74,9 +99,15 @@ jobs:
           cp bin/targets/realtek/rtl931x_nand/profiles.json firmware/
           cp .config firmware/build.config
           cd firmware
-          sha256sum * > SHA256SUMS
+          if [ -n "$LGS352C_RELEASE_VERSION" ]; then
+            mv build.config openwrt-realtek-rtl931x_nand.config
+            mv profiles.json openwrt-realtek-rtl931x_nand.json
+            sha256sum openwrt-* > openwrt-realtek-rtl931x_nand.sha256sums
+          else
+            sha256sum * > SHA256SUMS
+          fi
       - uses: actions/upload-artifact@v7
         with:
-          name: lgs352c-firmware
+          name: ${{ inputs.release_version != '' && 'bin-realtek-rtl931x_nand' || 'lgs352c-firmware' }}
           path: firmware/
           if-no-files-found: error

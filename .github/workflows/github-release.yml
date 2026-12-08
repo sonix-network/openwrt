@@ -147,6 +147,14 @@ jobs:
           path: logs/**
           if-no-files-found: error
           retention-days: 90
+  build-lgs352c:
+    name: Build LGS352C Full NAND
+    needs: setup
+    permissions:
+      contents: read
+    uses: ./.github/workflows/lgs352c-image.yml
+    with:
+      release_version: ${{ needs.setup.outputs.version_number }}
   # Publish the build as a pre-release first; the smoke test promotes it to a
   # full release only if the vEdge 1000 actually boots (see smoke-test/promote).
   release:
@@ -155,6 +163,7 @@ jobs:
     needs:
       - setup
       - build-matrix
+      - build-lgs352c
     steps:
       - name: Retrieve Artifacts
         uses: actions/download-artifact@v8
