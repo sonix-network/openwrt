@@ -197,7 +197,7 @@ jobs:
           name: bin-octeon-generic
           path: image
       - name: Smoke test on real vEdge 1000
-        uses: sonix-network/unwedge@a9e10bc8b94352c371497de72207bedf4ff9af22
+        uses: sonix-network/unwedge@bb979580e5267136048fa2ff1aeb4126d6e95ef4
         env:
           # Dial the internal gRPC endpoint directly. Squid denies CONNECT to its port.
           NO_PROXY: ${{ secrets.UNWEDGE_ADDR }}
