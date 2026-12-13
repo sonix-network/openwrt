@@ -2,6 +2,7 @@
 
 #include <asm/mach-rtl-otto/mach-rtl-otto.h>
 #include <linux/if_bridge.h>
+#include <linux/moduleparam.h>
 #include <linux/regmap.h>
 #include <net/dsa.h>
 
@@ -587,6 +588,11 @@ void otto_vlan_930x_tables_read(u32 vlan, struct otto_vlan_info *info)
 
 /* Group mask bits for the IGMP and MLD actions of VLAN_APP_PKT_CTRL */
 #define RTLDSA_93XX_VLAN_GROUP_IGMP_MLD	(BIT(2) | BIT(3))
+#define RTLDSA_931X_VLAN_GROUP_DHCP	BIT(4)
+
+static ushort dhcp_trap_vid;
+module_param(dhcp_trap_vid, ushort, 0400);
+MODULE_PARM_DESC(dhcp_trap_vid, "RTL931x DHCP trap test VLAN (0 disables)");
 
 void otto_vlan_930x_set_tagged(u32 vlan, struct otto_vlan_info *info)
 {
@@ -875,6 +881,8 @@ void otto_vlan_931x_set_tagged(u32 vlan, struct otto_vlan_info *info)
 	x |= ((u32)info->if_id & 0x3ff) << 20;
 	x |= (info->profile_id & 0xf) << 16;
 	x |= (info->multicast_grp_mask | RTLDSA_93XX_VLAN_GROUP_IGMP_MLD) & 0xffff;
+	if (dhcp_trap_vid && dhcp_trap_vid < VLAN_VID_MASK && vlan == dhcp_trap_vid)
+		x |= RTLDSA_931X_VLAN_GROUP_DHCP;
 	if (info->l2_tunnel_list_id >= 0) {
 		y = info->l2_tunnel_list_id << 18;
 		y |= BIT(31);

@@ -709,10 +709,10 @@ static void rteth_930x_hw_init(struct rteth_ctrl *ctrl)
 
 static void rteth_931x_hw_init(struct rteth_ctrl *ctrl)
 {
-	/* Trap IGMP and MLD to the CPU (IGMP_ACT = MLD_ACT = 1) in every VLAN
-	 * whose group mask selects them
+	/* Trap IGMP, MLD and DHCPv4 to the CPU when selected by the VLAN group
+	 * mask. The DHCP action is enabled only on the configured test VLAN.
 	 */
-	regmap_write(ctrl->map, RTETH_931X_VLAN_APP_PKT_CTRL, 0x9);
+	regmap_write(ctrl->map, RTETH_931X_VLAN_APP_PKT_CTRL, BIT(6) | BIT(3) | BIT(0));
 	/* Set PCIE_PWR_DOWN */
 	regmap_set_bits(ctrl->map, RTETH_931X_PS_SOC_CTRL, BIT(1));
 }
