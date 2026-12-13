@@ -197,14 +197,12 @@ jobs:
           name: bin-octeon-generic
           path: image
       - name: Smoke test on real vEdge 1000
-        uses: sonix-network/unwedge@v0.10.0
-        env:
-          # Dial the internal gRPC endpoint directly. Squid denies CONNECT to its port.
-          NO_PROXY: ${{ secrets.UNWEDGE_ADDR }}
+        uses: sonix-network/unwedge@1d142ed6eec671e45dcb99badb7f4053ca4d3a77
         with:
           image: image/openwrt-*-cisco_vedge1000-initramfs-kernel.bin
           boot-log: vedge1000-boot.log
           addr: ${{ secrets.UNWEDGE_ADDR }}
+          direct: "true"
           ca: ${{ secrets.UNWEDGE_CA }}
           cert: ${{ secrets.UNWEDGE_CLIENT_CERT }}
           key: ${{ secrets.UNWEDGE_CLIENT_KEY }}
