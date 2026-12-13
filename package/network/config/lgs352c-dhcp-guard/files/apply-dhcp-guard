@@ -1,0 +1,139 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -efu
+
+if [ "$#" -ne 2 ]; then
+    echo "Usage: ${0##*/} {plan|apply|verify} POLICY" >&2
+    exit 2
+fi
+mode=$1
+policy=$2
+case "$mode" in plan|apply|verify) ;; *) exit 2 ;; esac
+
+# The policy is one "lanN trusted|untrusted" entry per VLAN member.
+awk '
+    NF != 2 || $1 !~ /^lan([1-9]|[1-4][0-9]|5[0-2])$/ || seen[$1]++ { exit 1 }
+    $2 == "trusted" { trusted++; next }
+    $2 == "untrusted" { guarded++; next }
+    { exit 1 }
+    END { if (trusted != 1 || guarded < 1) exit 1 }
+' "$policy" || {
+    echo 'Invalid DHCP port policy: specify one trusted port and at least one untrusted port.' >&2
+    exit 1
+}
+guarded=$(awk '$2 == "untrusted" { print $1 }' "$policy")
+trusted=$(awk '$2 == "trusted" { print $1 }' "$policy")
+
+if [ "$mode" != plan ]; then
+    test "$(cat /tmp/sysinfo/board_name)" = linksys,lgs352c-full-nand
+    section=network.lan_vlan
+    test "$(uci -q get "$section")" = bridge-vlan
+    bridge=$(uci -q get "$section.device")
+    test -n "$bridge"
+    vid=$(uci -q get "$section.vlan")
+    case "$vid" in
+        ''|*[!0-9]*|0*) echo 'Invalid management VLAN ID.' >&2; exit 1 ;;
+    esac
+    if [ "${#vid}" -gt 4 ] || [ "$vid" -gt 4094 ]; then
+        echo 'Invalid management VLAN ID.' >&2
+        exit 1
+    fi
+
+    # Drops are port-wide. On a single-VLAN bridge, netifd selects the
+    # only untagged VLAN as the implicit PVID when no PVID is explicit.
+    config=$(uci -q show network)
+    vlans=$(printf '%s\n' "$config" | awk -F= '$2 == "bridge-vlan" { print $1 }')
+    for other in $vlans; do
+        [ "$other" = "$section" ] && continue
+        if [ "$(uci -q get "$other.device" || true)" = "$bridge" ]; then
+            echo 'Hardware DHCP guard requires a single VLAN on its bridge.' >&2
+            exit 1
+        fi
+    done
+
+    members=$(uci -q get "$section.ports")
+    observed=$(printf '%s\n' "$members" | awk '
+        {
+            for (i = 1; i <= NF; i++) {
+                if ($i !~ /^lan([1-9]|[1-4][0-9]|5[0-2])(:(u|\*|u\*|\*u))?$/)
+                    exit 1
+                sub(/:.*/, "", $i)
+                print $i
+            }
+        }
+    ') || {
+        printf 'VLAN %s includes a port that is not an untagged access port.\n' "$vid" >&2
+        exit 1
+    }
+    observed=$(printf '%s\n' "$observed" | sort)
+    expected=$(awk '{ print $1 }' "$policy" | sort)
+    if [ "$observed" != "$expected" ]; then
+        printf 'VLAN %s membership differs from the DHCP port policy.\n' "$vid" >&2
+        exit 1
+    fi
+
+    trusted_qdisc=$(tc qdisc show dev "$trusted")
+    if printf '%s\n' "$trusted_qdisc" | grep -Eq '^qdisc (clsact|ingress) '; then
+        for destination in 67 68; do
+            priority=$((49000 + destination))
+            trusted_filter=$(tc filter show dev "$trusted" ingress protocol ip pref "$priority")
+            if [ -n "$trusted_filter" ]; then
+                printf 'Trusted port %s has a filter at DHCP guard priority %s.\n' "$trusted" "$priority" >&2
+                exit 1
+            fi
+        done
+    fi
+fi
+
+if [ "$mode" = apply ]; then
+    for dev in $guarded; do
+        flags=$(cat "/sys/class/net/$dev/flags")
+        if [ "$((flags & 1))" -ne 0 ]; then
+            printf '%s is administratively up.\n' "$dev" >&2
+            exit 1
+        fi
+    done
+fi
+
+verify_filter() {
+    awk -v handle="$1" -v destination="$2" '
+        $1 == "filter" && $5 == "handle" { count++; if ($2 == "flower" && $6 == handle) found=1 }
+        $1 == "eth_type" && $2 == "ipv4" { ipv4=1 }
+        $1 == "ip_proto" && $2 == "udp" { udp=1 }
+        $1 == "src_port" && $2 == 67 { source=1 }
+        $1 == "dst_port" && $2 == destination { dest=1 }
+        $1 == "skip_sw" { skip=1 }
+        $1 == "in_hw" { hardware=1 }
+        /gact action drop/ { drop=1 }
+        $1 == "hw_stats" && $2 == "disabled" { no_stats=1 }
+        END { exit !(count == 1 && found && ipv4 && udp && source && dest && skip && hardware && drop && no_stats) }
+    '
+}
+
+for dev in $guarded; do
+    if [ "$mode" = apply ]; then
+        qdisc=$(tc qdisc show dev "$dev")
+        if ! printf '%s\n' "$qdisc" | grep -q '^qdisc clsact '; then
+            tc qdisc add dev "$dev" clsact
+        fi
+    fi
+    for destination in 67 68; do
+        priority=$((49000 + destination))
+        handle=$(printf '0x%x' "$((0x4c00 + destination))")
+        if [ "$mode" = plan ]; then
+            printf 'filter add dev %s ingress protocol ip pref %s handle %s flower skip_sw ip_proto udp src_port 67 dst_port %s action drop hw_stats disabled\n' \
+                "$dev" "$priority" "$handle" "$destination"
+            continue
+        fi
+        rule=$(tc filter show dev "$dev" ingress protocol ip pref "$priority")
+        if [ "$mode" = apply ] && [ -z "$rule" ]; then
+            tc filter add dev "$dev" ingress protocol ip pref "$priority" handle "$handle" flower \
+                skip_sw ip_proto udp src_port 67 dst_port "$destination" action drop hw_stats disabled
+            rule=$(tc filter show dev "$dev" ingress protocol ip pref "$priority")
+        fi
+        if ! printf '%s\n' "$rule" | verify_filter "$handle" "$destination"; then
+            printf '%s priority %s does not contain the expected hardware rule.\n' "$dev" "$priority" >&2
+            exit 1
+        fi
+    done
+done
