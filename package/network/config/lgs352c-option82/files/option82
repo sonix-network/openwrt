@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Forward intercepted DHCPv4 on one untagged LGS352C management VLAN."""
+import argparse
+import ctypes
+import os
+from pathlib import Path
+import re
+import selectors
+import socket
+import struct
+import subprocess
+import time
+
+COOKIE = bytes.fromhex("63825363")
+ETH_P_ALL = 0x0003
+SOL_PACKET = 263
+PACKET_IGNORE_OUTGOING = 23
+SO_ATTACH_FILTER = 26
+MAX_TRANSACTIONS = 256
+TRANSACTION_TTL = 60
+PORT_NAME = re.compile(r"lan(?:[1-9]|[1-4][0-9]|5[0-2])")
+TRAP = Path("/sys/module/rtl_otto_dsa/parameters/dhcp_trap_vid")
+
+# tcpdump -ddd -y EN10MB 'ip and udp and ((src port 68 and dst port 67) or (src port 67 and dst port 68))'
+DHCP_FILTER = (
+    (40, 0, 0, 12), (21, 0, 13, 2048), (48, 0, 0, 23), (21, 0, 11, 17),
+    (40, 0, 0, 20), (69, 9, 0, 8191), (177, 0, 0, 14), (72, 0, 0, 14),
+    (21, 0, 2, 68), (72, 0, 0, 16), (21, 3, 4, 67), (21, 0, 3, 67),
+    (72, 0, 0, 16), (21, 0, 1, 68), (6, 0, 0, 262144), (6, 0, 0, 0),
+)
+
+
+class SockFilter(ctypes.Structure):
+    _fields_ = [
+        ("code", ctypes.c_ushort), ("jt", ctypes.c_ubyte),
+        ("jf", ctypes.c_ubyte), ("k", ctypes.c_uint32),
+    ]
+
+
+class SockFprog(ctypes.Structure):
+    _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.POINTER(SockFilter))]
+
+
+def attach_filter(sock):
+    instructions = (SockFilter * len(DHCP_FILTER))(
+        *(SockFilter(*entry) for entry in DHCP_FILTER)
+    )
+    program = SockFprog(len(instructions), instructions)
+    libc = ctypes.CDLL(None, use_errno=True)
+    setsockopt = libc.setsockopt
+    setsockopt.argtypes = (
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint,
+    )
+    if setsockopt(sock.fileno(), socket.SOL_SOCKET, SO_ATTACH_FILTER,
+                  ctypes.byref(program), ctypes.sizeof(program)):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+def read_policy(path):
+    policy = {}
+    for line in path.read_text().splitlines():
+        fields = line.split()
+        if len(fields) != 2:
+            raise ValueError("Expected one port and trust setting per line")
+        port, role = fields
+        if not PORT_NAME.fullmatch(port) or port in policy or role not in ("trusted", "untrusted"):
+            raise ValueError("Invalid or duplicate DHCP policy entry")
+        policy[port] = role
+    if list(policy.values()).count("trusted") != 1 or len(policy) < 2:
+        raise ValueError("Expected one trusted port and at least one untrusted port")
+    return policy
+
+
+def port_directory(port):
+    return Path("/sys/class/net") / port
+
+
+def validate_topology(vid, policy):
+    if Path("/tmp/sysinfo/board_name").read_text().strip() != "linksys,lgs352c-full-nand":
+        raise RuntimeError("The DHCP trap requires a Full NAND LGS352C")
+    if int(TRAP.read_text()) != vid:
+        raise RuntimeError("The configured VLAN does not have hardware DHCP interception")
+    vlan_rows = subprocess.check_output(
+        ["bridge", "vlan", "show", "vid", str(vid)], text=True
+    ).splitlines()[1:]
+    bridges = {(port_directory(port) / "master").resolve(strict=True).name for port in policy}
+    if len(bridges) != 1:
+        raise RuntimeError("All policy ports must be members of the same bridge")
+    bridge, = bridges
+    port_rows = {tuple(row.split()) for row in vlan_rows if row.split()[0] != bridge}
+    if port_rows != {(port, str(vid), "PVID", "Egress", "Untagged") for port in policy}:
+        raise RuntimeError("Policy must cover every untagged hardware port on the VLAN")
+    for port in policy:
+        vlans = subprocess.check_output(["bridge", "vlan", "show", "dev", port], text=True)
+        if len(vlans.splitlines()) != 2:
+            raise RuntimeError(f"Unexpected VLAN membership on {port}")
+    return bridge
+
+
+def forwarding(port, bridge):
+    try:
+        device = port_directory(port)
+        return ((device / "master").resolve(strict=True).name == bridge
+                and (device / "brport/state").read_text().strip() == "3")
+    except FileNotFoundError:
+        return False
+
+
+def checksum(data):
+    data += bytes(len(data) % 2)
+    total = sum(struct.unpack(f"!{len(data) // 2}H", data))
+    while total > 0xffff:
+        total = (total & 0xffff) + (total >> 16)
+    return 0xffff ^ total
+
+def decode(frame):
+    if len(frame) < 14 + 20 + 8 + 241 or frame[12:14] != b"\x08\x00":
+        raise ValueError("Not Ethernet IPv4 DHCP")
+    header_size = (frame[14] & 15) * 4
+    if frame[14] >> 4 != 4 or header_size < 20 or frame[23] != 17:
+        raise ValueError("Invalid IPv4 UDP header")
+    ip = frame[14:14 + header_size]
+    ip_length, fragment = struct.unpack_from("!H2xH", ip, 2)
+    udp_start = 14 + header_size
+    if fragment & 0x3fff or 14 + ip_length > len(frame):
+        raise ValueError("Fragmented or truncated packet")
+    source, destination, length, _ = struct.unpack_from("!HHHH", frame, udp_start)
+    if length != ip_length - header_size or length < 8 + 241:
+        raise ValueError("Invalid UDP length")
+    end = udp_start + length
+    bootp = frame[udp_start + 8:udp_start + 248]
+    if bootp[1:3] != b"\x01\x06" or bootp[236:240] != COOKIE:
+        raise ValueError("Unsupported BOOTP header")
+    options = []
+    offset = udp_start + 248
+    while offset < end:
+        code = frame[offset]
+        offset += 1
+        if code == 255:
+            return ip, (source, destination), bootp, options
+        if code == 0:
+            continue
+        if offset == end:
+            break
+        size = frame[offset]
+        offset += 1
+        if offset + size > end:
+            break
+        options.append((code, frame[offset:offset + size]))
+        offset += size
+    raise ValueError("Malformed DHCP options")
+
+def single_option(options, code):
+    values = [value for number, value in options if number == code]
+    if len(values) > 1:
+        raise ValueError(f"Duplicate option {code}")
+    return values[0] if values else None
+
+def encode(ethernet, ip, ports, bootp, options):
+    payload = bootp + b"".join(bytes((number, len(value))) + value for number, value in options)
+    payload = (payload + b"\xff").ljust(300, b"\x00")
+    udp_length = len(payload) + 8
+    if len(ip) + udp_length > 1500:
+        raise ValueError("DHCP packet exceeds test interface MTU")
+    header = bytearray(ip)
+    struct.pack_into("!H", header, 2, len(ip) + udp_length)
+    header[10:12] = b"\x00\x00"
+    struct.pack_into("!H", header, 10, checksum(header))
+    udp = struct.pack("!HHHH", *ports, udp_length, 0)
+    pseudo = ip[12:20] + struct.pack("!BBH", 0, socket.IPPROTO_UDP, udp_length)
+    udp = udp[:6] + struct.pack("!H", checksum(pseudo + udp + payload) or 0xffff)
+    return ethernet + header + udp + payload
+
+def forward(selector, sockets, policy, bridge, vid, verbose):
+    trusted = next(port for port, role in policy.items() if role == "trusted")
+    remote_id = bytes.fromhex((port_directory(bridge) / "address").read_text().replace(":", ""))
+    relays = {}
+    for port in policy:
+        if port == trusted:
+            continue
+        circuit = f"{port}.{vid}".encode("ascii")
+        relays[port] = bytes((1, len(circuit))) + circuit + bytes((2, len(remote_id))) + remote_id
+    transactions = {}
+    leases = {}
+    print("READY", flush=True)
+    while True:
+        for event, _ in selector.select():
+            port, sock = event.data, event.fileobj
+            frame, address = sock.recvfrom(2048)
+            if address[2] == socket.PACKET_OUTGOING or not forwarding(port, bridge):
+                continue
+            try:
+                ip, ports, bootp, options = decode(frame)
+                dhcp_type = single_option(options, 53)
+                agent = single_option(options, 82)
+                mac = bootp[28:34]
+                xid = bootp[4:8]
+                now = time.monotonic()
+                transactions = {item: route for item, route in transactions.items() if route[1] > now}
+                leases = {item: lease for item, lease in leases.items() if lease[2] > now}
+                if port != trusted and ports == (68, 67) and bootp[0] == 1:
+                    if dhcp_type not in (b"\x01", b"\x03", b"\x04", b"\x07", b"\x08"):
+                        continue
+                    if agent is not None or any(bootp[24:28]) or mac != frame[6:12]:
+                        raise ValueError("Untrusted relay metadata or client MAC")
+                    if not forwarding(trusted, bridge):
+                        continue
+                    relay = relays[port]
+                    key = (xid, mac, relay)
+                    if key not in transactions and len(transactions) >= MAX_TRANSACTIONS:
+                        raise ValueError("Too many pending DHCP transactions")
+                    packet = encode(frame[:14], ip, ports, bootp, options + [(82, relay)])
+                    sockets[trusted].send(packet)
+                    transactions[key] = (port, now + TRANSACTION_TTL)
+                    if dhcp_type in (b"\x04", b"\x07") and leases.get(mac, (None,))[0] == port:
+                        leases.pop(mac)
+                    if verbose:
+                        print(f"Inserted Option 82 at {port} VLAN {vid}, xid={xid.hex()}", flush=True)
+                elif port == trusted and ports == (67, 68) and bootp[0] == 2:
+                    key = (xid, mac, agent)
+                    route = transactions.get(key)
+                    if route is None or dhcp_type not in (b"\x02", b"\x05", b"\x06"):
+                        continue
+                    access_port, _ = route
+                    if not forwarding(access_port, bridge):
+                        continue
+                    lease = single_option(options, 51)
+                    packet = encode(frame[:14], ip, ports, bootp,
+                                    [(code, value) for code, value in options if code != 82])
+                    sockets[access_port].send(packet)
+                    if verbose:
+                        print(f"Removed Option 82 toward {access_port}, xid={xid.hex()}", flush=True)
+                    if dhcp_type == b"\x05" and len(lease or b"") == 4 and any(bootp[16:20]):
+                        seconds, = struct.unpack("!I", lease)
+                        if mac not in leases and len(leases) >= MAX_TRANSACTIONS:
+                            if verbose:
+                                print("Lease table is full", flush=True)
+                            continue
+                        address = socket.inet_ntoa(bootp[16:20])
+                        leases[mac] = (access_port, address, now + seconds)
+                        print(f"BIND {access_port} VLAN {vid} {mac.hex(':')} {address} {seconds}s",
+                              flush=True)
+                        transactions.pop(key, None)
+                    elif dhcp_type == b"\x06":
+                        if leases.get(mac, (None,))[0] == access_port:
+                            leases.pop(mac)
+                        transactions.pop(key, None)
+            except ValueError as error:
+                if verbose:
+                    print(f"Drop {port}: {error}", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--vlan", type=int, required=True)
+    parser.add_argument("--policy", type=Path, required=True)
+    parser.add_argument("--verbose", action="store_true")
+    args = parser.parse_args()
+    if not 1 <= args.vlan <= 4094:
+        parser.error("VLAN ID must be in the range 1–4094")
+    policy = read_policy(args.policy)
+    bridge = validate_topology(args.vlan, policy)
+    with selectors.DefaultSelector() as selector:
+        sockets = {}
+        for port in policy:
+            sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(ETH_P_ALL))
+            attach_filter(sock)
+            sock.setsockopt(SOL_PACKET, PACKET_IGNORE_OUTGOING, 1)
+            sock.bind((port, 0))
+            selector.register(sock, selectors.EVENT_READ, port)
+            sockets[port] = sock
+        forward(selector, sockets, policy, bridge, args.vlan, args.verbose)
+
+
+if __name__ == "__main__":
+    main()
