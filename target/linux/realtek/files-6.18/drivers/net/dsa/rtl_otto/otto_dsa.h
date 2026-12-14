@@ -601,6 +601,7 @@ struct otto_dsa_priv {
 
 	/** @vlan_proto: bridge VLAN protocol (ETH_P_*) owning each VID, 0 if none */
 	u16 vlan_proto[MAX_VLANS];
+	u16 dhcp_trap_vid;
 
 	/** @lagmembers: Port (bit) is part of any LAG */
 	u64 lagmembers;

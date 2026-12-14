@@ -1323,6 +1323,7 @@ static void otto_dsa_sw_remove(struct platform_device *pdev)
 	otto_dsa_switch_irq_disable(priv);
 	if (priv->link_state_irq_requested)
 		free_irq(priv->link_state_irq, priv->ds);
+	otto_vlan_dhcp_trap_fini(priv);
 	dsa_unregister_switch(priv->ds);
 
 	otto_tc_cleanup(priv);
@@ -1361,6 +1362,7 @@ static struct platform_driver rtl83xx_switch_driver = {
 		.name = "rtl83xx-switch",
 		.pm = NULL,
 		.of_match_table = rtl83xx_switch_of_ids,
+		.dev_groups = otto_vlan_groups,
 	},
 };
 
