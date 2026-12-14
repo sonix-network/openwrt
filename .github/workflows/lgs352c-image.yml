@@ -38,6 +38,7 @@ jobs:
           cp sonix/diffconfig-linksys_lgs352c .config
           sed -i "s/^CONFIG_TARGET_realtek_rtl931x_nand_DEVICE_linksys_lgs352c=y$/CONFIG_TARGET_realtek_rtl931x_nand_DEVICE_${LGS352C_DEVICE}=y/" .config
           cat sonix/overrides >> .config
+          printf '%s\n' CONFIG_PACKAGE_lgs352c-dhcp-guard=y >> .config
           if [ -n "$LGS352C_RELEASE_VERSION" ]; then
             printf '%s\n' "$LGS352C_RELEASE_VERSION" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}\.[0-9]+$'
             version="$LGS352C_RELEASE_VERSION"
@@ -57,6 +58,7 @@ jobs:
           for package in python3 openssh-server openssh-sftp-server sudo frr nginx-luci-jwt-auth prometheus-node-exporter; do
             grep -E "^${package} " *-"$LGS352C_DEVICE".manifest
           done
+          grep -E '^lgs352c-dhcp-guard ' *-"$LGS352C_DEVICE".manifest
           if [ "$LGS352C_DEVICE" = linksys_lgs352c-full-nand ]; then
             for package in ustp tc-tiny kmod-sched-flower; do
               grep -q "^${package} " *-"$LGS352C_DEVICE".manifest
