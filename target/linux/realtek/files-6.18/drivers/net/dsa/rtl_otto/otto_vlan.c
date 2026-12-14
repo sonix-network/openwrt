@@ -3,8 +3,8 @@
 #include <asm/mach-rtl-otto/mach-rtl-otto.h>
 #include <linux/if_bridge.h>
 #include <linux/if_vlan.h>
-#include <linux/moduleparam.h>
 #include <linux/regmap.h>
+#include <linux/sysfs.h>
 #include <net/dsa.h>
 
 #include "otto_dsa.h"
@@ -591,10 +591,6 @@ void otto_vlan_930x_tables_read(u32 vlan, struct otto_vlan_info *info)
 #define RTLDSA_93XX_VLAN_GROUP_IGMP_MLD	(BIT(2) | BIT(3))
 #define RTLDSA_931X_VLAN_GROUP_DHCP	BIT(4)
 
-static ushort dhcp_trap_vid;
-module_param(dhcp_trap_vid, ushort, 0600);
-MODULE_PARM_DESC(dhcp_trap_vid, "RTL931x DHCP trap test VLAN, applied on VLAN programming");
-
 void otto_vlan_930x_set_tagged(u32 vlan, struct otto_vlan_info *info)
 {
 	u32 v, w;
@@ -873,7 +869,6 @@ void otto_vlan_931x_set_tagged(u32 vlan, struct otto_vlan_info *info)
 {
 	u32 v, w, x, y;
 	u32 buf[4];
-	u16 trap_vid = READ_ONCE(dhcp_trap_vid);
 
 	v = info->member_ports >> 25;
 	w = (info->member_ports & GENMASK(24, 0)) << 7;
@@ -883,9 +878,6 @@ void otto_vlan_931x_set_tagged(u32 vlan, struct otto_vlan_info *info)
 	x |= ((u32)info->if_id & 0x3ff) << 20;
 	x |= (info->profile_id & 0xf) << 16;
 	x |= (info->multicast_grp_mask | RTLDSA_93XX_VLAN_GROUP_IGMP_MLD) & 0xffff;
-	x &= ~RTLDSA_931X_VLAN_GROUP_DHCP;
-	if (trap_vid && trap_vid < VLAN_VID_MASK && vlan == trap_vid)
-		x |= RTLDSA_931X_VLAN_GROUP_DHCP;
 	if (info->l2_tunnel_list_id >= 0) {
 		y = info->l2_tunnel_list_id << 18;
 		y |= BIT(31);
@@ -900,6 +892,101 @@ void otto_vlan_931x_set_tagged(u32 vlan, struct otto_vlan_info *info)
 
 	otto_table_write(RTL9310_TBL_VLAN, vlan, &buf);
 }
+
+static int otto_vlan_931x_set_dhcp_trap(struct otto_dsa_priv *priv, u16 vid)
+{
+	u16 target;
+	u32 entry[4];
+	int handle, ret;
+
+	guard(mutex)(&priv->reg_mutex);
+
+	if (vid == priv->dhcp_trap_vid)
+		return 0;
+	if (vid && priv->dhcp_trap_vid)
+		return -EBUSY;
+	if (vid && priv->vlan_proto[vid] != ETH_P_8021Q)
+		return -ENOENT;
+
+	target = vid ? vid : priv->dhcp_trap_vid;
+	handle = otto_table_acquire(RTL9310_TBL_VLAN);
+	if (handle < 0)
+		return handle;
+
+	ret = __otto_table_read(handle, target, &entry);
+	if (!ret) {
+		if (vid)
+			entry[2] |= RTLDSA_931X_VLAN_GROUP_DHCP;
+		else
+			entry[2] &= ~RTLDSA_931X_VLAN_GROUP_DHCP;
+		ret = __otto_table_write(handle, target, &entry);
+	}
+	otto_table_release(handle);
+
+	if (!ret)
+		priv->dhcp_trap_vid = vid;
+	return ret;
+}
+
+void otto_vlan_dhcp_trap_fini(struct otto_dsa_priv *priv)
+{
+	if (priv->family_id == RTL9310_FAMILY_ID)
+		otto_vlan_931x_set_dhcp_trap(priv, 0);
+}
+
+static ssize_t dhcp_trap_vid_show(struct device *dev, struct device_attribute *attr,
+				 char *buf)
+{
+	struct otto_dsa_priv *priv = dev_get_drvdata(dev);
+
+	guard(mutex)(&priv->reg_mutex);
+	return sysfs_emit(buf, "%u\n", priv->dhcp_trap_vid);
+}
+
+static ssize_t dhcp_trap_vid_store(struct device *dev, struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct otto_dsa_priv *priv = dev_get_drvdata(dev);
+	u16 vid;
+	int ret;
+
+	ret = kstrtou16(buf, 10, &vid);
+	if (ret)
+		return ret;
+	if (vid >= VLAN_VID_MASK)
+		return -EINVAL;
+
+	ret = otto_vlan_931x_set_dhcp_trap(priv, vid);
+	if (ret)
+		return ret;
+	return count;
+}
+
+static DEVICE_ATTR_RW(dhcp_trap_vid);
+
+static struct attribute *otto_vlan_attrs[] = {
+	&dev_attr_dhcp_trap_vid.attr,
+	NULL,
+};
+
+static umode_t otto_vlan_attr_is_visible(struct kobject *kobj, struct attribute *attr, int n)
+{
+	struct otto_dsa_priv *priv = dev_get_drvdata(kobj_to_dev(kobj));
+
+	if (!priv || priv->family_id != RTL9310_FAMILY_ID)
+		return 0;
+	return attr->mode;
+}
+
+static const struct attribute_group otto_vlan_group = {
+	.attrs = otto_vlan_attrs,
+	.is_visible = otto_vlan_attr_is_visible,
+};
+
+const struct attribute_group *otto_vlan_groups[] = {
+	&otto_vlan_group,
+	NULL,
+};
 
 void otto_vlan_931x_set_untagged(u32 vlan, u64 portmask)
 {

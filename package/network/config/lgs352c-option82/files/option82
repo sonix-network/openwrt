@@ -20,7 +20,6 @@ SO_ATTACH_FILTER = 26
 MAX_TRANSACTIONS = 256
 TRANSACTION_TTL = 60
 PORT_NAME = re.compile(r"lan(?:[1-9]|[1-4][0-9]|5[0-2])")
-TRAP = Path("/sys/module/rtl_otto_dsa/parameters/dhcp_trap_vid")
 
 # tcpdump -ddd -y EN10MB 'ip and udp and ((src port 68 and dst port 67) or (src port 67 and dst port 68))'
 DHCP_FILTER = (
@@ -80,7 +79,8 @@ def port_directory(port):
 def validate_topology(vid, policy):
     if Path("/tmp/sysinfo/board_name").read_text().strip() != "linksys,lgs352c-full-nand":
         raise RuntimeError("The DHCP trap requires a Full NAND LGS352C")
-    if int(TRAP.read_text()) != vid:
+    trap = port_directory(next(iter(policy))) / "device/dhcp_trap_vid"
+    if int(trap.read_text()) != vid:
         raise RuntimeError("The configured VLAN does not have hardware DHCP interception")
     vlan_rows = subprocess.check_output(
         ["bridge", "vlan", "show", "vid", str(vid)], text=True

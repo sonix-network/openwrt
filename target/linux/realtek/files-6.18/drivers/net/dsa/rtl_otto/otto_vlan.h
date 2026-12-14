@@ -149,6 +149,8 @@ int otto_vlan_931x_profile_get(struct otto_dsa_priv *priv, int idx,
 void otto_vlan_931x_profile_dump(struct otto_dsa_priv *priv, int idx);
 void otto_vlan_931x_tables_read(u32 vlan, struct otto_vlan_info *info);
 void otto_vlan_931x_set_tagged(u32 vlan, struct otto_vlan_info *info);
+void otto_vlan_dhcp_trap_fini(struct otto_dsa_priv *priv);
+extern const struct attribute_group *otto_vlan_groups[];
 void otto_vlan_931x_set_untagged(u32 vlan, u64 portmask);
 void otto_vlan_931x_port_forward_on_inner(struct otto_dsa_priv *priv, int port, bool is_set);
 void otto_vlan_931x_profile_setup(struct otto_dsa_priv *priv, int profile);
