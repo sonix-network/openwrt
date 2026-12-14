@@ -4,6 +4,7 @@
 import argparse
 from contextlib import contextmanager, ExitStack
 import ctypes
+import errno
 import fcntl
 import json
 import os
@@ -22,6 +23,10 @@ ETH_P_ALL = 0x0003
 SOL_PACKET = 263
 PACKET_IGNORE_OUTGOING = 23
 SO_ATTACH_FILTER = 26
+SOL_NETLINK = 270
+NETLINK_ADD_MEMBERSHIP = 1
+RTNLGRP_LINK = 1
+RTNLGRP_BRVLAN = 33
 MAX_TRANSACTIONS = 256
 MAX_BINDINGS = 4096
 TRANSACTION_TTL = 60
@@ -281,6 +286,28 @@ def forwarding(port, bridge):
         return False
 
 
+def subscribe_topology(sock):
+    sock.bind((0, 0))
+    for group in (RTNLGRP_LINK, RTNLGRP_BRVLAN):
+        sock.setsockopt(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, group)
+    sock.setblocking(False)
+
+
+def topology_notifications_pending(sock):
+    pending = False
+    for _ in range(64):
+        try:
+            _, sender = sock.recvfrom(65536)
+            pending |= sender[0] == 0
+        except BlockingIOError:
+            return pending
+        except OSError as error:
+            if error.errno != errno.ENOBUFS:
+                raise
+            pending = True
+    return pending
+
+
 def checksum(data):
     data += bytes(len(data) % 2)
     total = sum(struct.unpack(f"!{len(data) // 2}H", data))
@@ -346,7 +373,7 @@ def encode(ethernet, ip, ports, bootp, options):
     udp = udp[:6] + struct.pack("!H", checksum(pseudo + udp + payload) or 0xffff)
     return ethernet + header + udp + payload
 
-def forward(selector, sockets, policy, bridge, vid, verbose, trap, bindings):
+def forward(selector, sockets, policy, bridge, vid, verbose, trap, bindings, topology=None):
     trusted = next(port for port, role in policy.items() if role == "trusted")
     remote_id = bytes.fromhex((port_directory(bridge) / "address").read_text().replace(":", ""))
     relays = {}
@@ -357,16 +384,27 @@ def forward(selector, sockets, policy, bridge, vid, verbose, trap, bindings):
         relays[port] = bytes((1, len(circuit))) + circuit + bytes((2, len(remote_id))) + remote_id
     transactions = {}
     check_at = time.monotonic() + 5
+
+    def check_topology():
+        if int(trap.read_text()) != vid or validate_topology(vid, policy) != bridge:
+            raise RuntimeError("DHCP trap topology changed")
+
+    def check_notifications():
+        if topology is not None and topology_notifications_pending(topology):
+            check_topology()
+
     print("READY", flush=True)
     while True:
         events = selector.select(timeout=max(0, check_at - time.monotonic()))
+        check_notifications()
         if time.monotonic() >= check_at:
-            if int(trap.read_text()) != vid or validate_topology(vid, policy) != bridge:
-                raise RuntimeError("DHCP trap topology changed")
+            check_topology()
             check_at = time.monotonic() + 5
             bindings.expire(time.monotonic())
             bindings.flush()
         for event, _ in events:
+            if event.fileobj is topology:
+                continue
             port, sock = event.data, event.fileobj
             frame, address = sock.recvfrom(2048)
             if address[2] == socket.PACKET_OUTGOING or not forwarding(port, bridge):
@@ -391,6 +429,9 @@ def forward(selector, sockets, policy, bridge, vid, verbose, trap, bindings):
                     if key not in transactions and len(transactions) >= MAX_TRANSACTIONS:
                         raise ValueError("Too many pending DHCP transactions")
                     packet = encode(frame[:14], ip, ports, bootp, options + [(82, relay)])
+                    check_notifications()
+                    if not forwarding(port, bridge) or not forwarding(trusted, bridge):
+                        continue
                     sockets[trusted].send(packet)
                     transactions[key] = (port, now + TRANSACTION_TTL)
                     if dhcp_type in (b"\x04", b"\x07"):
@@ -408,6 +449,9 @@ def forward(selector, sockets, policy, bridge, vid, verbose, trap, bindings):
                     lease = single_option(options, 51)
                     packet = encode(frame[:14], ip, ports, bootp,
                                     [(code, value) for code, value in options if code != 82])
+                    check_notifications()
+                    if not forwarding(port, bridge) or not forwarding(access_port, bridge):
+                        continue
                     sockets[access_port].send(packet)
                     if verbose:
                         print(f"Removed Option 82 toward {access_port}, xid={xid.hex()}", flush=True)
@@ -448,6 +492,10 @@ def main():
     trap = port_directory(next(iter(policy))) / "device/dhcp_trap_vid"
     with ExitStack() as sockets_stack, ExitStack() as management:
         claim = management.enter_context(manage_trap(trap, args.vlan)) if args.manage_trap else None
+        topology = sockets_stack.enter_context(
+            socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE)
+        )
+        subscribe_topology(topology)
         bridge = wait_for_topology(args.vlan, policy, args.wait_ready)
         bindings = Bindings(args.bindings, args.vlan, {port for port in policy
                                                      if policy[port] == "untrusted"})
@@ -455,6 +503,7 @@ def main():
         if claim is None and int(trap.read_text()) != args.vlan:
             raise RuntimeError("The configured VLAN does not have hardware DHCP interception")
         selector = sockets_stack.enter_context(selectors.DefaultSelector())
+        selector.register(topology, selectors.EVENT_READ)
         sockets = {}
         for port in policy:
             sock = sockets_stack.enter_context(
@@ -467,7 +516,7 @@ def main():
             sockets[port] = sock
         if claim is not None:
             claim()
-        forward(selector, sockets, policy, bridge, args.vlan, args.verbose, trap, bindings)
+        forward(selector, sockets, policy, bridge, args.vlan, args.verbose, trap, bindings, topology)
 
 
 def stop(signum, frame):
