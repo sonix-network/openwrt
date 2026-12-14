@@ -14,6 +14,7 @@ import signal
 import socket
 import struct
 import subprocess
+import tempfile
 import time
 
 COOKIE = bytes.fromhex("63825363")
@@ -22,7 +23,11 @@ SOL_PACKET = 263
 PACKET_IGNORE_OUTGOING = 23
 SO_ATTACH_FILTER = 26
 MAX_TRANSACTIONS = 256
+MAX_BINDINGS = 4096
 TRANSACTION_TTL = 60
+BINDING_FLUSH_INTERVAL = 5
+MAX_LEASE = 0xffffffff
+MAX_BINDING_FILE = 1024 * 1024
 PORT_NAME = re.compile(r"lan(?:[1-9]|[1-4][0-9]|5[0-2])")
 OWNER = Path("/var/run/lgs352c-option82.lock")
 
@@ -44,6 +49,125 @@ class SockFilter(ctypes.Structure):
 
 class SockFprog(ctypes.Structure):
     _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.POINTER(SockFilter))]
+
+
+class Bindings:
+    def __init__(self, path, vid, access_ports):
+        self.path = path
+        self.vid = vid
+        self.access_ports = access_ports
+        self.boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        self.entries = {}
+        self.dirty = bool(path)
+        self.flush_at = 0
+        if path:
+            self.load()
+
+    def load(self):
+        try:
+            with self.path.open() as stream:
+                data = stream.read(MAX_BINDING_FILE + 1)
+            if len(data) > MAX_BINDING_FILE:
+                raise ValueError("DHCP binding snapshot is too large")
+            document = json.loads(data)
+            if not isinstance(document, dict) or document.get("vlan") != self.vid:
+                return
+            same_boot = document.get("boot_id") == self.boot
+            wall, elapsed = time.time(), time.monotonic()
+            written_at = document.get("written_at")
+            if not same_boot and (type(written_at) not in (int, float)
+                                  or not 0 <= written_at <= wall):
+                return
+            records = document.get("bindings")
+            if not isinstance(records, list):
+                return
+            for entry in records[:MAX_BINDINGS]:
+                self.load_entry(entry, same_boot, wall, elapsed)
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as error:
+            print(f"Could not read DHCP bindings: {error}", flush=True)
+
+    def load_entry(self, entry, same_boot, wall, elapsed):
+        if not isinstance(entry, dict):
+            return
+        port, address, mac = (entry.get(field) for field in ("port", "address", "mac"))
+        if not isinstance(port, str) or port not in self.access_ports:
+            return
+        if not isinstance(mac, str) or not re.fullmatch(r"[0-9a-f]{12}", mac):
+            return
+        try:
+            socket.inet_pton(socket.AF_INET, address)
+        except (OSError, TypeError):
+            return
+        timestamp = entry.get("boottime_expiry" if same_boot else "expires_at")
+        baseline = elapsed if same_boot else wall
+        if type(timestamp) not in (int, float) or not baseline < timestamp <= baseline + MAX_LEASE:
+            return
+        self.entries[bytes.fromhex(mac)] = (port, address, elapsed + timestamp - baseline)
+
+    def record(self, mac, port, address, seconds, now):
+        if not seconds:
+            self.remove(mac, port)
+            return False
+        if mac not in self.entries and len(self.entries) >= MAX_BINDINGS:
+            return False
+        self.entries[mac] = (port, address, now + seconds)
+        self.dirty = True
+        return True
+
+    def remove(self, mac, port):
+        if self.entries.get(mac, (None,))[0] == port:
+            self.entries.pop(mac)
+            self.dirty = True
+
+    def expire(self, now):
+        for mac, (_, _, expires) in list(self.entries.items()):
+            if expires <= now:
+                self.entries.pop(mac)
+                self.dirty = True
+
+    def flush(self, force=False):
+        if not self.path or not self.dirty:
+            return
+        now = time.monotonic()
+        if not force and now < self.flush_at:
+            return
+        self.flush_at = now + BINDING_FLUSH_INTERVAL
+        self.expire(now)
+        wall = time.time()
+        document = {
+            "boot_id": self.boot,
+            "vlan": self.vid,
+            "written_at": wall,
+            "bindings": [
+                {"mac": mac.hex(), "port": port, "address": address,
+                 "expires_at": wall + expires - now, "boottime_expiry": expires}
+                for mac, (port, address, expires) in sorted(self.entries.items())
+            ],
+        }
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", dir=self.path.parent,
+                                             prefix=f".{self.path.name}.",
+                                             delete=False) as stream:
+                temporary = Path(stream.name)
+                json.dump(document, stream, separators=(",", ":"))
+                stream.write("\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            temporary.replace(self.path)
+            directory = os.open(self.path.parent, os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+            self.dirty = False
+        except OSError as error:
+            print(f"Could not save DHCP bindings: {error}", flush=True)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
 
 def attach_filter(sock):
@@ -222,7 +346,7 @@ def encode(ethernet, ip, ports, bootp, options):
     udp = udp[:6] + struct.pack("!H", checksum(pseudo + udp + payload) or 0xffff)
     return ethernet + header + udp + payload
 
-def forward(selector, sockets, policy, bridge, vid, verbose, trap):
+def forward(selector, sockets, policy, bridge, vid, verbose, trap, bindings):
     trusted = next(port for port, role in policy.items() if role == "trusted")
     remote_id = bytes.fromhex((port_directory(bridge) / "address").read_text().replace(":", ""))
     relays = {}
@@ -232,7 +356,6 @@ def forward(selector, sockets, policy, bridge, vid, verbose, trap):
         circuit = f"{port}.{vid}".encode("ascii")
         relays[port] = bytes((1, len(circuit))) + circuit + bytes((2, len(remote_id))) + remote_id
     transactions = {}
-    leases = {}
     check_at = time.monotonic() + 5
     print("READY", flush=True)
     while True:
@@ -241,6 +364,8 @@ def forward(selector, sockets, policy, bridge, vid, verbose, trap):
             if int(trap.read_text()) != vid or validate_topology(vid, policy) != bridge:
                 raise RuntimeError("DHCP trap topology changed")
             check_at = time.monotonic() + 5
+            bindings.expire(time.monotonic())
+            bindings.flush()
         for event, _ in events:
             port, sock = event.data, event.fileobj
             frame, address = sock.recvfrom(2048)
@@ -254,7 +379,6 @@ def forward(selector, sockets, policy, bridge, vid, verbose, trap):
                 xid = bootp[4:8]
                 now = time.monotonic()
                 transactions = {item: route for item, route in transactions.items() if route[1] > now}
-                leases = {item: lease for item, lease in leases.items() if lease[2] > now}
                 if port != trusted and ports == (68, 67) and bootp[0] == 1:
                     if dhcp_type not in (b"\x01", b"\x03", b"\x04", b"\x07", b"\x08"):
                         continue
@@ -269,8 +393,8 @@ def forward(selector, sockets, policy, bridge, vid, verbose, trap):
                     packet = encode(frame[:14], ip, ports, bootp, options + [(82, relay)])
                     sockets[trusted].send(packet)
                     transactions[key] = (port, now + TRANSACTION_TTL)
-                    if dhcp_type in (b"\x04", b"\x07") and leases.get(mac, (None,))[0] == port:
-                        leases.pop(mac)
+                    if dhcp_type in (b"\x04", b"\x07"):
+                        bindings.remove(mac, port)
                     if verbose:
                         print(f"Inserted Option 82 at {port} VLAN {vid}, xid={xid.hex()}", flush=True)
                 elif port == trusted and ports == (67, 68) and bootp[0] == 2:
@@ -289,18 +413,13 @@ def forward(selector, sockets, policy, bridge, vid, verbose, trap):
                         print(f"Removed Option 82 toward {access_port}, xid={xid.hex()}", flush=True)
                     if dhcp_type == b"\x05" and len(lease or b"") == 4 and any(bootp[16:20]):
                         seconds, = struct.unpack("!I", lease)
-                        if mac not in leases and len(leases) >= MAX_TRANSACTIONS:
-                            if verbose:
-                                print("Lease table is full", flush=True)
-                            continue
                         address = socket.inet_ntoa(bootp[16:20])
-                        leases[mac] = (access_port, address, now + seconds)
-                        print(f"BIND {access_port} VLAN {vid} {mac.hex(':')} {address} {seconds}s",
-                              flush=True)
+                        if bindings.record(mac, access_port, address, seconds, now):
+                            print(f"BIND {access_port} VLAN {vid} {mac.hex(':')} {address} {seconds}s",
+                                  flush=True)
                         transactions.pop(key, None)
                     elif dhcp_type == b"\x06":
-                        if leases.get(mac, (None,))[0] == access_port:
-                            leases.pop(mac)
+                        bindings.remove(mac, access_port)
                         transactions.pop(key, None)
             except ValueError as error:
                 if verbose:
@@ -312,6 +431,8 @@ def main():
     parser.add_argument("--vlan", type=int, required=True)
     parser.add_argument("--policy", type=Path, required=True)
     parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--bindings", type=Path,
+                        help="Write an atomic JSON snapshot to this path")
     parser.add_argument("--manage-trap", action="store_true",
                         help="Enable interception after validation and disable it on exit")
     parser.add_argument("--wait-ready", type=int, default=0,
@@ -328,6 +449,9 @@ def main():
     with ExitStack() as sockets_stack, ExitStack() as management:
         claim = management.enter_context(manage_trap(trap, args.vlan)) if args.manage_trap else None
         bridge = wait_for_topology(args.vlan, policy, args.wait_ready)
+        bindings = Bindings(args.bindings, args.vlan, {port for port in policy
+                                                     if policy[port] == "untrusted"})
+        sockets_stack.callback(bindings.flush, force=True)
         if claim is None and int(trap.read_text()) != args.vlan:
             raise RuntimeError("The configured VLAN does not have hardware DHCP interception")
         selector = sockets_stack.enter_context(selectors.DefaultSelector())
@@ -343,7 +467,7 @@ def main():
             sockets[port] = sock
         if claim is not None:
             claim()
-        forward(selector, sockets, policy, bridge, args.vlan, args.verbose, trap)
+        forward(selector, sockets, policy, bridge, args.vlan, args.verbose, trap, bindings)
 
 
 def stop(signum, frame):

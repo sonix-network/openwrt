@@ -6,18 +6,19 @@ STOP=03
 USE_PROCD=1
 
 start_service() {
-	local enabled vlan policy
+	local enabled vlan policy bindings
 
 	config_load 'lgs352c-option82'
 	config_get_bool enabled main enabled 0
 	[ "$enabled" -eq 1 ] || return 0
 	config_get vlan main vlan 1
 	config_get policy main policy /etc/lgs352c/dhcp-guard.ports
+	config_get bindings main bindings /var/run/lgs352c-option82-bindings.json
 	[ -r "$policy" ] || return 1
 
 	procd_open_instance
 	procd_set_param command /usr/libexec/lgs352c/option82 --vlan "$vlan" \
-		--policy "$policy" --manage-trap --wait-ready 45
+		--policy "$policy" --bindings "$bindings" --manage-trap --wait-ready 45
 	procd_set_param file "$policy"
 	procd_set_param respawn 3600 2 5
 	procd_set_param term_timeout 10
