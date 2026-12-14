@@ -1,14 +1,22 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
+# shellcheck shell=dash
 set -efu
 
-if [ "$#" -ne 2 ]; then
-    echo "Usage: ${0##*/} {plan|apply|verify} POLICY" >&2
+usage() {
+    printf 'Usage: %s {plan|apply|verify} POLICY\n       %s apply-port POLICY PORT\n' \
+        "${0##*/}" "${0##*/}" >&2
     exit 2
-fi
-mode=$1
+}
+
+mode=${1:-}
+case "$mode" in
+    plan|apply|verify) [ "$#" -eq 2 ] || usage ;;
+    apply-port) [ "$#" -eq 3 ] || usage ;;
+    *) usage ;;
+esac
 policy=$2
-case "$mode" in plan|apply|verify) ;; *) exit 2 ;; esac
+target=${3:-}
 
 # The policy is one "lanN trusted|untrusted" entry per VLAN member.
 awk '
@@ -110,30 +118,84 @@ verify_filter() {
     '
 }
 
-for dev in $guarded; do
-    if [ "$mode" = apply ]; then
+configure_port() {
+    local dev="$1" operation="$2" qdisc destination priority handle rule
+
+    if [ "$operation" = apply ] || [ "$operation" = apply-port ]; then
         qdisc=$(tc qdisc show dev "$dev")
-        if ! printf '%s\n' "$qdisc" | grep -q '^qdisc clsact '; then
+        if ! printf '%s\n' "$qdisc" | grep -Eq '^qdisc (clsact|ingress) '; then
             tc qdisc add dev "$dev" clsact
+            [ "$operation" != apply-port ] || created_qdisc=1
         fi
     fi
     for destination in 67 68; do
         priority=$((49000 + destination))
         handle=$(printf '0x%x' "$((0x4c00 + destination))")
-        if [ "$mode" = plan ]; then
+        if [ "$operation" = plan ]; then
             printf 'filter add dev %s ingress protocol ip pref %s handle %s flower skip_sw ip_proto udp src_port 67 dst_port %s action drop hw_stats disabled\n' \
                 "$dev" "$priority" "$handle" "$destination"
             continue
         fi
         rule=$(tc filter show dev "$dev" ingress protocol ip pref "$priority")
-        if [ "$mode" = apply ] && [ -z "$rule" ]; then
+        if [ -z "$rule" ] && { [ "$operation" = apply ] || [ "$operation" = apply-port ]; }; then
             tc filter add dev "$dev" ingress protocol ip pref "$priority" handle "$handle" flower \
                 skip_sw ip_proto udp src_port 67 dst_port "$destination" action drop hw_stats disabled
+            [ "$operation" != apply-port ] || added_priorities="$added_priorities $priority"
             rule=$(tc filter show dev "$dev" ingress protocol ip pref "$priority")
         fi
         if ! printf '%s\n' "$rule" | verify_filter "$handle" "$destination"; then
             printf '%s priority %s does not contain the expected hardware rule.\n' "$dev" "$priority" >&2
-            exit 1
+            return 1
         fi
     done
-done
+}
+
+port_is_isolated() {
+    local master rows
+    master=$(readlink "/sys/class/net/$target/master") || return
+    [ "${master##*/}" = "$bridge" ] || return 1
+    [ "$(cat "/sys/class/net/$bridge/bridge/vlan_filtering")" = 1 ] || return 1
+    rows=$(bridge vlan show dev "$target") || return
+    [ -z "$(printf '%s\n' "$rows" | sed '1d')" ]
+}
+
+revert_target() {
+    local status=$? priority
+    trap - EXIT HUP INT TERM
+    if [ "$status" -ne 0 ] && port_is_isolated; then
+        if [ "$created_qdisc" -eq 1 ]; then
+            tc qdisc del dev "$target" clsact
+        else
+            for priority in $added_priorities; do
+                tc filter del dev "$target" ingress protocol ip pref "$priority" flower
+            done
+        fi
+    fi
+    exit "$status"
+}
+
+if [ "$mode" = apply-port ]; then
+    if ! printf '%s\n' "$guarded" | grep -Fxq -- "$target"; then
+        echo 'The selected port must be untrusted in the DHCP policy.' >&2
+        exit 1
+    fi
+    for dev in $guarded; do
+        [ "$dev" = "$target" ] || configure_port "$dev" verify || exit 1
+    done
+    if configure_port "$target" verify 2>/dev/null; then
+        exit 0
+    fi
+    if ! port_is_isolated; then
+        echo 'The selected port must be on the management bridge with no live VLAN membership.' >&2
+        exit 1
+    fi
+    created_qdisc=0
+    added_priorities=
+    trap revert_target EXIT
+    trap 'exit 1' HUP INT TERM
+    configure_port "$target" apply-port
+else
+    for dev in $guarded; do
+        configure_port "$dev" "$mode"
+    done
+fi
