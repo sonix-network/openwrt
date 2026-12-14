@@ -105,16 +105,30 @@ fi
 
 verify_filter() {
     awk -v handle="$1" -v destination="$2" '
-        $1 == "filter" && $5 == "handle" { count++; if ($2 == "flower" && $6 == handle) found=1 }
-        $1 == "eth_type" && $2 == "ipv4" { ipv4=1 }
-        $1 == "ip_proto" && $2 == "udp" { udp=1 }
-        $1 == "src_port" && $2 == 67 { source=1 }
-        $1 == "dst_port" && $2 == destination { dest=1 }
-        $1 == "skip_sw" { skip=1 }
-        $1 == "in_hw" { hardware=1 }
-        /gact action drop/ { drop=1 }
-        $1 == "hw_stats" && $2 == "disabled" { no_stats=1 }
-        END { exit !(count == 1 && found && ipv4 && udp && source && dest && skip && hardware && drop && no_stats) }
+        NF == 0 { next }
+        $1 == "filter" && $2 == "flower" && $3 == "chain" && $4 == "0" {
+            if (NF == 4) next
+            if (NF == 6 && $5 == "handle" && $6 == handle) { count++; next }
+            invalid=1
+            next
+        }
+        NF == 2 && $1 == "eth_type" && $2 == "ipv4" { ipv4++; next }
+        NF == 2 && $1 == "ip_proto" && $2 == "udp" { udp++; next }
+        NF == 2 && $1 == "src_port" && $2 == 67 { source++; next }
+        NF == 2 && $1 == "dst_port" && $2 == destination { dest++; next }
+        NF == 1 && $1 == "skip_sw" { skip++; next }
+        NF == 3 && $1 == "in_hw" && $2 == "in_hw_count" && $3 == 1 { hardware++; next }
+        NF == 6 && $1 == "action" && $2 == "order" && $3 == "1:" &&
+            $4 == "gact" && $5 == "action" && $6 == "drop" { drop++; next }
+        NF == 6 && $1 == "random" && $2 == "type" && $3 == "none" &&
+            $4 == "pass" && $5 == "val" && $6 == "0" { next }
+        NF == 6 && $1 == "index" && $3 == "ref" && $5 == "bind" { next }
+        NF == 2 && $1 == "hw_stats" && $2 == "disabled" { no_stats++; next }
+        { invalid=1 }
+        END {
+            exit !(!invalid && count == 1 && ipv4 == 1 && udp == 1 && source == 1 &&
+                   dest == 1 && skip == 1 && hardware == 1 && drop == 1 && no_stats == 1)
+        }
     '
 }
 
