@@ -10,12 +10,13 @@ define Package/lgs352c-dhcp-guard
   SECTION:=net
   CATEGORY:=Network
   TITLE:=LGS352C hardware DHCPv4 guard helper
-  DEPENDS:=@TARGET_realtek_rtl931x_nand +tc-tiny +kmod-sched-flower +uci
+  DEPENDS:=@TARGET_realtek_rtl931x_nand +tc-tiny +kmod-sched-flower +uci +ip-bridge
 endef
 
 define Package/lgs352c-dhcp-guard/description
   Validate a single-VLAN bridge and its explicit trusted/untrusted port policy,
   then apply or verify hardware-only DHCPv4 server drops on untrusted ports.
+  A single access port can be prepared before admission to the VLAN.
   No policy or service is enabled by installing this package.
 endef
 
