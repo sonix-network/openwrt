@@ -2,11 +2,15 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Forward intercepted DHCPv4 on one untagged LGS352C management VLAN."""
 import argparse
+from contextlib import contextmanager, ExitStack
 import ctypes
+import fcntl
+import json
 import os
 from pathlib import Path
 import re
 import selectors
+import signal
 import socket
 import struct
 import subprocess
@@ -20,6 +24,7 @@ SO_ATTACH_FILTER = 26
 MAX_TRANSACTIONS = 256
 TRANSACTION_TTL = 60
 PORT_NAME = re.compile(r"lan(?:[1-9]|[1-4][0-9]|5[0-2])")
+OWNER = Path("/var/run/lgs352c-option82.lock")
 
 # tcpdump -ddd -y EN10MB 'ip and udp and ((src port 68 and dst port 67) or (src port 67 and dst port 68))'
 DHCP_FILTER = (
@@ -77,26 +82,70 @@ def port_directory(port):
 
 
 def validate_topology(vid, policy):
-    if Path("/tmp/sysinfo/board_name").read_text().strip() != "linksys,lgs352c-full-nand":
-        raise RuntimeError("The DHCP trap requires a Full NAND LGS352C")
-    trap = port_directory(next(iter(policy))) / "device/dhcp_trap_vid"
-    if int(trap.read_text()) != vid:
-        raise RuntimeError("The configured VLAN does not have hardware DHCP interception")
-    vlan_rows = subprocess.check_output(
-        ["bridge", "vlan", "show", "vid", str(vid)], text=True
-    ).splitlines()[1:]
+    vlan_rows = json.loads(subprocess.check_output(["bridge", "-j", "vlan", "show"]))
     bridges = {(port_directory(port) / "master").resolve(strict=True).name for port in policy}
     if len(bridges) != 1:
         raise RuntimeError("All policy ports must be members of the same bridge")
     bridge, = bridges
-    port_rows = {tuple(row.split()) for row in vlan_rows if row.split()[0] != bridge}
-    if port_rows != {(port, str(vid), "PVID", "Egress", "Untagged") for port in policy}:
+    vlan_ports = {}
+    for row in vlan_rows:
+        port = row["ifname"]
+        if port == bridge:
+            continue
+        memberships = row.get("vlans", [])
+        if any(vlan["vlan"] <= vid <= vlan.get("vlanEnd", vlan["vlan"])
+               for vlan in memberships):
+            vlan_ports[port] = memberships
+    if vlan_ports.keys() != policy.keys():
         raise RuntimeError("Policy must cover every untagged hardware port on the VLAN")
-    for port in policy:
-        vlans = subprocess.check_output(["bridge", "vlan", "show", "dev", port], text=True)
-        if len(vlans.splitlines()) != 2:
+    for port, memberships in vlan_ports.items():
+        if len(memberships) != 1:
             raise RuntimeError(f"Unexpected VLAN membership on {port}")
+        membership, = memberships
+        if (membership["vlan"] != vid or membership.get("vlanEnd", vid) != vid
+                or not {"PVID", "Egress Untagged"} <= set(membership.get("flags", []))):
+            raise RuntimeError(f"Expected untagged PVID {vid} on {port}")
     return bridge
+
+
+def wait_for_topology(vid, policy, wait):
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            return validate_topology(vid, policy)
+        except (RuntimeError, FileNotFoundError, subprocess.CalledProcessError):
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(1)
+
+
+@contextmanager
+def manage_trap(trap, vid, owner_path=OWNER):
+    # Keep the owner record after an abnormal exit so procd can reopen the
+    # same VLAN. A trap set manually or by another service is left alone.
+    owner = os.open(owner_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(owner, "r+") as record:
+        fcntl.flock(record, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        identity = f"{trap.resolve(strict=True)} {vid}\n"
+        active = int(trap.read_text())
+        if active and (active != vid or record.read() != identity):
+            raise RuntimeError("The switch already has another DHCP trap owner")
+
+        def claim():
+            record.seek(0)
+            record.truncate()
+            record.write(identity)
+            record.flush()
+            trap.write_text(f"{vid}\n")
+
+        try:
+            yield claim
+        finally:
+            record.seek(0)
+            if record.read() == identity and int(trap.read_text()) == vid:
+                trap.write_text("0\n")
+            record.seek(0)
+            record.truncate()
 
 
 def forwarding(port, bridge):
@@ -173,7 +222,7 @@ def encode(ethernet, ip, ports, bootp, options):
     udp = udp[:6] + struct.pack("!H", checksum(pseudo + udp + payload) or 0xffff)
     return ethernet + header + udp + payload
 
-def forward(selector, sockets, policy, bridge, vid, verbose):
+def forward(selector, sockets, policy, bridge, vid, verbose, trap):
     trusted = next(port for port, role in policy.items() if role == "trusted")
     remote_id = bytes.fromhex((port_directory(bridge) / "address").read_text().replace(":", ""))
     relays = {}
@@ -184,9 +233,15 @@ def forward(selector, sockets, policy, bridge, vid, verbose):
         relays[port] = bytes((1, len(circuit))) + circuit + bytes((2, len(remote_id))) + remote_id
     transactions = {}
     leases = {}
+    check_at = time.monotonic() + 5
     print("READY", flush=True)
     while True:
-        for event, _ in selector.select():
+        events = selector.select(timeout=max(0, check_at - time.monotonic()))
+        if time.monotonic() >= check_at:
+            if int(trap.read_text()) != vid or validate_topology(vid, policy) != bridge:
+                raise RuntimeError("DHCP trap topology changed")
+            check_at = time.monotonic() + 5
+        for event, _ in events:
             port, sock = event.data, event.fileobj
             frame, address = sock.recvfrom(2048)
             if address[2] == socket.PACKET_OUTGOING or not forwarding(port, bridge):
@@ -257,22 +312,45 @@ def main():
     parser.add_argument("--vlan", type=int, required=True)
     parser.add_argument("--policy", type=Path, required=True)
     parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--manage-trap", action="store_true",
+                        help="Enable interception after validation and disable it on exit")
+    parser.add_argument("--wait-ready", type=int, default=0,
+                        help="Seconds to wait for the access VLAN to be configured")
     args = parser.parse_args()
     if not 1 <= args.vlan <= 4094:
         parser.error("VLAN ID must be in the range 1–4094")
+    if not 0 <= args.wait_ready <= 120:
+        parser.error("Startup wait must be in the range 0–120 seconds")
+    if Path("/tmp/sysinfo/board_name").read_text().strip() != "linksys,lgs352c-full-nand":
+        raise RuntimeError("The DHCP trap requires a Full NAND LGS352C")
     policy = read_policy(args.policy)
-    bridge = validate_topology(args.vlan, policy)
-    with selectors.DefaultSelector() as selector:
+    trap = port_directory(next(iter(policy))) / "device/dhcp_trap_vid"
+    with ExitStack() as sockets_stack, ExitStack() as management:
+        claim = management.enter_context(manage_trap(trap, args.vlan)) if args.manage_trap else None
+        bridge = wait_for_topology(args.vlan, policy, args.wait_ready)
+        if claim is None and int(trap.read_text()) != args.vlan:
+            raise RuntimeError("The configured VLAN does not have hardware DHCP interception")
+        selector = sockets_stack.enter_context(selectors.DefaultSelector())
         sockets = {}
         for port in policy:
-            sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(ETH_P_ALL))
+            sock = sockets_stack.enter_context(
+                socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(ETH_P_ALL))
+            )
             attach_filter(sock)
             sock.setsockopt(SOL_PACKET, PACKET_IGNORE_OUTGOING, 1)
             sock.bind((port, 0))
             selector.register(sock, selectors.EVENT_READ, port)
             sockets[port] = sock
-        forward(selector, sockets, policy, bridge, args.vlan, args.verbose)
+        if claim is not None:
+            claim()
+        forward(selector, sockets, policy, bridge, args.vlan, args.verbose, trap)
+
+
+def stop(signum, frame):
+    raise SystemExit(0)
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
     main()
