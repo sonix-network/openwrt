@@ -38,6 +38,7 @@ jobs:
           cp sonix/diffconfig-linksys_lgs352c .config
           sed -i "s/^CONFIG_TARGET_realtek_rtl931x_nand_DEVICE_linksys_lgs352c=y$/CONFIG_TARGET_realtek_rtl931x_nand_DEVICE_${LGS352C_DEVICE}=y/" .config
           cat sonix/overrides >> .config
+          printf '%s\n' CONFIG_PACKAGE_lgs352c-dhcp-guard=y CONFIG_PACKAGE_lgs352c-option82=y >> .config
           if [ -n "$LGS352C_RELEASE_VERSION" ]; then
             printf '%s\n' "$LGS352C_RELEASE_VERSION" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}\.[0-9]+$'
             version="$LGS352C_RELEASE_VERSION"
@@ -47,6 +48,9 @@ jobs:
           sed -i "s/SONIX-GIT/SONIX-${version}/g" .config
           make defconfig
           grep -qx "CONFIG_TARGET_realtek_rtl931x_nand_DEVICE_${LGS352C_DEVICE}=y" .config
+          for package in lgs352c-dhcp-guard lgs352c-option82; do
+            grep -qx "CONFIG_PACKAGE_${package}=y" .config
+          done
       - name: Build firmware
         run: |
           make -j"$(nproc)" download
@@ -54,7 +58,7 @@ jobs:
       - name: Verify the management packages
         run: |
           cd bin/targets/realtek/rtl931x_nand
-          for package in python3 openssh-server openssh-sftp-server sudo frr nginx-luci-jwt-auth prometheus-node-exporter; do
+          for package in python3 openssh-server openssh-sftp-server sudo frr nginx-luci-jwt-auth prometheus-node-exporter lgs352c-dhcp-guard lgs352c-option82; do
             grep -E "^${package} " *-"$LGS352C_DEVICE".manifest
           done
           if [ "$LGS352C_DEVICE" = linksys_lgs352c-full-nand ]; then
